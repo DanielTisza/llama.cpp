@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-opencl-legacy.h"
+#include "ggml-opencl-legacy-kernels.h"
 #include "ggml-backend-impl.h"
 
 #include <cstring>
@@ -27,7 +28,14 @@ struct ggml_opencl_legacy_state {
     cl_platform_id   platform = nullptr;
     cl_device_id     device   = nullptr;
     cl_context       context  = nullptr;
-    cl_command_queue queue    = nullptr;
+    
+	cl_command_queue queue    = nullptr;
+	cl_program       program  = nullptr;
+	cl_kernel        k_q4_0_gemv = nullptr;
+	cl_kernel        k_q4_0_gemm = nullptr;
+	cl_kernel        k_f32_gemv  = nullptr;
+	cl_kernel        k_f32_gemm  = nullptr;
+
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
 };
@@ -70,6 +78,32 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 
             state.queue = clCreateCommandQueue(state.context, state.device, 0, &err);
             CL_CHECK(err);
+
+            const char * src_ptr = OCL_LEGACY_KERNELS_SRC;
+            size_t src_len = std::strlen(src_ptr);
+            state.program = clCreateProgramWithSource(state.context, 1, &src_ptr, &src_len, &err);
+            CL_CHECK(err);
+
+            err = clBuildProgram(state.program, 1, &state.device, "-cl-mad-enable -cl-no-signed-zeros", nullptr, nullptr);
+            if (err != CL_SUCCESS) {
+                size_t log_size = 0;
+                clGetProgramBuildInfo(state.program, state.device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
+                std::vector<char> build_log(log_size + 1, 0);
+                clGetProgramBuildInfo(state.program, state.device, CL_PROGRAM_BUILD_LOG, log_size, build_log.data(), nullptr);
+                GGML_ABORT("OpenCL 1.2 kernel build failed (%d):\\n%s\\n", err, build_log.data());
+            }
+
+            state.k_q4_0_gemv = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv", &err);
+			CL_CHECK(err);
+            
+			state.k_q4_0_gemm = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm", &err);
+			CL_CHECK(err);
+            
+			state.k_f32_gemv  = clCreateKernel(state.program, "mul_mat_f32_f32_gemv",  &err);
+			CL_CHECK(err);
+
+            state.k_f32_gemm  = clCreateKernel(state.program, "mul_mat_f32_f32_gemm",  &err); 
+			CL_CHECK(err);
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
                           state.device_name.c_str(), state.vram_total / (1024 * 1024));
@@ -209,6 +243,93 @@ static void ggml_backend_opencl_legacy_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static inline void get_tensor_cl_mem(const struct ggml_tensor * t, cl_mem & out_mem, cl_ulong & out_offset) {
+    const struct ggml_tensor * base_t = t->view_src ? t->view_src : t;
+    GGML_ASSERT(base_t->buffer != nullptr);
+    auto * buf_ctx = (ggml_backend_ocl_buffer_context *)base_t->buffer->context;
+    out_mem    = buf_ctx->mem;
+    out_offset = (cl_ulong)((size_t)t->data - (size_t)ggml_backend_ocl_buffer_get_base(base_t->buffer));
+}
+
+static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
+    cl_ulong off0 = 0, off1 = 0, offd = 0;
+    get_tensor_cl_mem(src0, mem0, off0);
+    get_tensor_cl_mem(src1, mem1, off1);
+    get_tensor_cl_mem(dst,  memd, offd);
+
+    const int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
+    const int ne11 = (int)src1->ne[1], ne12 = (int)src1->ne[2], ne13 = (int)src1->ne[3];
+
+    const cl_ulong nb01 = (cl_ulong)src0->nb[1], nb02 = (cl_ulong)src0->nb[2], nb03 = (cl_ulong)src0->nb[3];
+    const cl_ulong nb11 = (cl_ulong)src1->nb[1], nb12 = (cl_ulong)src1->nb[2], nb13 = (cl_ulong)src1->nb[3];
+    const cl_ulong nb1  = (cl_ulong)dst->nb[1],  nb2  = (cl_ulong)dst->nb[2],  nb3  = (cl_ulong)dst->nb[3];
+
+    const int r2 = ne12 / ne02;
+    const int r3 = ne13 / ne03;
+
+    const bool is_gemv = (ne11 == 1);
+    const bool is_q4_0 = (src0->type == GGML_TYPE_Q4_0);
+
+    cl_kernel kernel = is_q4_0 ? (is_gemv ? ocl.k_q4_0_gemv : ocl.k_q4_0_gemm)
+                               : (is_gemv ? ocl.k_f32_gemv  : ocl.k_f32_gemm);
+
+    int arg = 0;
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+
+    if (is_gemv) {
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+
+        size_t local[3]  = { 64, 1, 1 };
+        size_t global[3] = { (size_t)ne01 * 64, (size_t)ne12, (size_t)ne13 };
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+    } else {
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne12));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb11));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+
+        //size_t m_padded  = (((size_t)ne01 + 63) / 64) * 64;
+        //size_t local[3]  = { 64, 1, 1 };
+        //size_t global[3] = { m_padded, (size_t)ne11, (size_t)(ne12 * ne13) };
+        //CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+		
+		size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+    }
+}
+
 static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_UNUSED(backend);
     auto & ocl = get_ocl_state();
@@ -220,9 +341,9 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
         }
 
         switch (node->op) {
-            case GGML_OP_MUL_MAT:
-                // TODO (Step 2): Dispatch TeraScale 2 float4 Q4_0 GEMV (N=1) or GEMM (N>1) kernel here
-                break;
+			case GGML_OP_MUL_MAT:
+				ggml_opencl_legacy_mul_mat(ocl, node);
+				break;
 
             case GGML_OP_NONE:
             case GGML_OP_RESHAPE:
