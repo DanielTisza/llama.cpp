@@ -70,6 +70,10 @@
 #include "ggml-blas.h"
 #endif
 
+#ifdef GGML_USE_OPENCL_LEGACY
+#include "ggml-opencl-legacy.h"
+#endif
+
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
@@ -165,6 +169,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_BLAS
         register_backend(ggml_backend_blas_reg());
+#endif
+#ifdef GGML_USE_OPENCL_LEGACY
+        register_backend(ggml_backend_opencl_legacy_reg());
 #endif
 #ifdef GGML_USE_RPC
         register_backend(ggml_backend_rpc_reg());
@@ -583,6 +590,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
 #endif
 
     ggml_backend_load_best("blas",     silent, dir_path);
+	ggml_backend_load_best("opencl_legacy", silent, dir_path);
     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
     ggml_backend_load_best("cann",     silent, dir_path);
