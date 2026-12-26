@@ -265,25 +265,34 @@ __kernel void mul_mat_q4_0_f32_gemv_1t_per_row(
     dst_ptr[m] = sum;
 }
 
-
 __kernel void mul_mat_q4_0_f32_gemv_coalesced(
-    __global const half  * restrict scales,
-    __global const uint4 * restrict quants,
-    __global const float * restrict x_ptr,
-    __global       float * restrict dst_ptr,
-    int ne00, int ne01)
+    __global const uchar * restrict src0_base, ulong src0_off,
+    ulong q_off, ulong slice_bytes,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
 {
-    int m = get_global_id(0);
+    int m   = get_global_id(0);
+    int i12 = get_global_id(1);
+    int i13 = get_global_id(2);
     if (m >= ne01) return;
+
+    int i02 = i12 / r2;
+    __global const uchar * restrict slice  = src0_base + src0_off + (ulong)i02 * slice_bytes;
+    __global const half  * restrict scales = (__global const half  * restrict)(slice);
+    __global const uint  * restrict quants = (__global const uint  * restrict)(slice + q_off);
+    __global const float * restrict x_ptr  = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
     int num_blocks = ne00 >> 5;
     float sum = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
         int idx = b * ne01 + m;
-        // 100% coalesced across all 64 lanes in the wavefront!
         float d  = vload_half(idx, scales);
-        uint4 q4 = quants[idx];
+        uint4 q4 = vload4((size_t)idx, quants);
 
         __global const float * restrict xb = x_ptr + (b << 5);
         float4 x0 = vload4(0, xb);
@@ -317,6 +326,78 @@ __kernel void mul_mat_q4_0_f32_gemv_coalesced(
         sum = fma(d, dot_qx - 8.0f * sum_x, sum);
     }
 
+    __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+    dst_ptr[m] = sum;
+}
+
+
+
+__kernel void mul_mat_q4_0_f32_gemm_coalesced(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    ulong q_off, ulong slice_bytes,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne11, int ne12,
+    ulong nb11, ulong nb12, ulong nb13,
+    ulong nb1,  ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m = get_global_id(0);
+    int n = get_global_id(1);
+    int z = get_global_id(2);
+
+    if (m >= ne01 || n >= ne11) return;
+
+    int i12 = z % ne12;
+    int i13 = z / ne12;
+    int i02 = i12 / r2;
+
+    __global const uchar * restrict slice  = src0_base + src0_off + (ulong)i02 * slice_bytes;
+    __global const half  * restrict scales = (__global const half  * restrict)(slice);
+    __global const uint  * restrict quants = (__global const uint  * restrict)(slice + q_off);
+    __global const float * restrict x_ptr  = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+
+    int num_blocks = ne00 >> 5;
+    float sum = 0.0f;
+
+    for (int b = 0; b < num_blocks; b++) {
+        int idx = b * ne01 + m;
+        float d  = vload_half(idx, scales);
+        uint4 q4 = vload4((size_t)idx, quants);
+
+        __global const float * restrict xb = x_ptr + (b << 5);
+        float4 x0 = vload4(0, xb);
+        float4 x1 = vload4(1, xb);
+        float4 x2 = vload4(2, xb);
+        float4 x3 = vload4(3, xb);
+        float4 x4 = vload4(4, xb);
+        float4 x5 = vload4(5, xb);
+        float4 x6 = vload4(6, xb);
+        float4 x7 = vload4(7, xb);
+
+        float4 sx = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+        uchar4 c0 = as_uchar4(q4.x);
+        uchar4 c1 = as_uchar4(q4.y);
+        uchar4 c2 = as_uchar4(q4.z);
+        uchar4 c3 = as_uchar4(q4.w);
+
+        float4 acc = (float4)(0.0f);
+        acc = fma(convert_float4(c0 & (uchar4)(0x0Fu)), x0, acc);
+        acc = fma(convert_float4(c1 & (uchar4)(0x0Fu)), x1, acc);
+        acc = fma(convert_float4(c2 & (uchar4)(0x0Fu)), x2, acc);
+        acc = fma(convert_float4(c3 & (uchar4)(0x0Fu)), x3, acc);
+        acc = fma(convert_float4(c0 >> 4),              x4, acc);
+        acc = fma(convert_float4(c1 >> 4),              x5, acc);
+        acc = fma(convert_float4(c2 >> 4),              x6, acc);
+        acc = fma(convert_float4(c3 >> 4),              x7, acc);
+
+        float dot_qx = (acc.x + acc.y) + (acc.z + acc.w);
+        sum = fma(d, dot_qx - 8.0f * sum_x, sum);
+    }
+
+    __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
     dst_ptr[m] = sum;
 }
 

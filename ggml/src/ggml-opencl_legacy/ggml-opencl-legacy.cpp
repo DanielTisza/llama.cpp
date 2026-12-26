@@ -52,6 +52,9 @@ struct ggml_opencl_legacy_state {
 	cl_kernel		 k_glu = nullptr;
 	cl_kernel		k_q8_0_gemv = nullptr;
 	cl_kernel		k_get_rows_f32 = nullptr;
+	cl_kernel 		k_q4_0_gemv_coal = nullptr;
+	cl_kernel 		k_q4_0_gemm_coal = nullptr;
+
 	
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
@@ -130,6 +133,9 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_glu = clCreateKernel(state.program, "op_glu_f32", &err); CL_CHECK(err);
 			state.k_q8_0_gemv    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv", &err); CL_CHECK(err);
 			state.k_get_rows_f32 = clCreateKernel(state.program, "op_get_rows_f32_f32",   &err); CL_CHECK(err);
+			state.k_q4_0_gemv_coal = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_coalesced", &err); CL_CHECK(err);
+			state.k_q4_0_gemm_coal = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_coalesced", &err); CL_CHECK(err);
+
 
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
@@ -195,12 +201,98 @@ static void * ggml_backend_ocl_buffer_get_base(ggml_backend_buffer_t buffer) {
     return (void *)0x1000;
 }
 
-static void ggml_backend_ocl_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+
+// Helper: compute aligned offset where packed uint4 quants start inside a repacked Q4_0 slice
+static inline size_t q4_0_repacked_quants_offset(int ne00, int ne01) {
+    size_t num_blocks = (size_t)(ne00 >> 5);
+    size_t scales_bytes = num_blocks * (size_t)ne01 * sizeof(uint16_t);
+    return (scales_bytes + 15) & ~(size_t)15; // 16-byte align for uint4
+}
+
+static inline size_t q4_0_repacked_slice_bytes(int ne00, int ne01) {
+    size_t num_blocks = (size_t)(ne00 >> 5);
+    return q4_0_repacked_quants_offset(ne00, ne01) + num_blocks * (size_t)ne01 * 16;
+}
+
+static inline bool is_repackable_q4_0(const struct ggml_tensor * t) {
+    return t->type == GGML_TYPE_Q4_0 &&
+           (t->ne[0] % 32 == 0) &&
+           t->ne[1] > 1 &&
+           t->ne[3] == 1 &&
+           t->nb[0] == 18;
+}
+
+
+
+
+static void ggml_backend_ocl_buffer_set_tensor(
+        ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,
+        const void * data, size_t offset, size_t size) {
     auto * ctx = (ggml_backend_ocl_buffer_context *)buffer->context;
     auto & ocl = get_ocl_state();
     size_t tensor_offset = (size_t)tensor->data - (size_t)ggml_backend_ocl_buffer_get_base(buffer);
+
+    static int repacked_count = 0;
+    static int skipped_chunk_count = 0;
+
+    if (is_repackable_q4_0(tensor)) {
+        if (offset == 0 && size == ggml_nbytes(tensor)) {
+            const int ne00 = (int)tensor->ne[0];
+            const int ne01 = (int)tensor->ne[1];
+            const int ne02 = (int)tensor->ne[2];
+            const int num_blocks = ne00 >> 5;
+
+            const size_t q_off       = q4_0_repacked_quants_offset(ne00, ne01);
+            const size_t slice_bytes = q4_0_repacked_slice_bytes(ne00, ne01);
+            const size_t total_bytes = slice_bytes * (size_t)ne02;
+
+            if (tensor_offset + total_bytes <= ctx->size) {
+                if (repacked_count < 3) {
+                    fprintf(stderr, "[ocl-diag] repacking Q4_0 tensor '%s' [%d, %d, %d] (%zu bytes)\n",
+                            tensor->name, ne00, ne01, ne02, total_bytes);
+                }
+                repacked_count++;
+
+                std::vector<uint8_t> repacked(total_bytes, 0);
+                const uint8_t * src_bytes = (const uint8_t *)data;
+
+                for (int i02 = 0; i02 < ne02; i02++) {
+                    const uint8_t * src_slice = src_bytes + (size_t)i02 * tensor->nb[2];
+                    uint8_t       * dst_slice = repacked.data() + (size_t)i02 * slice_bytes;
+
+                    uint16_t * dst_scales = (uint16_t *)dst_slice;
+                    uint8_t  * dst_quants = dst_slice + q_off;
+
+                    for (int m = 0; m < ne01; m++) {
+                        const uint8_t * row = src_slice + (size_t)m * tensor->nb[1];
+                        for (int b = 0; b < num_blocks; b++) {
+                            const uint8_t * blk = row + (size_t)b * 18;
+                            size_t idx = (size_t)b * (size_t)ne01 + (size_t)m;
+                            std::memcpy(&dst_scales[idx], blk, 2);
+                            std::memcpy(dst_quants + idx * 16, blk + 2, 16);
+                        }
+                    }
+                }
+
+                CL_CHECK(clEnqueueWriteBuffer(ocl.queue, ctx->mem, CL_TRUE, tensor_offset, total_bytes, repacked.data(), 0, nullptr, nullptr));
+                return;
+            } else {
+                fprintf(stderr, "[ocl-diag] WARNING: buffer too small to repack '%s' (need %zu, max %zu)\n",
+                        tensor->name, tensor_offset + total_bytes, ctx->size);
+            }
+        } else {
+            if (skipped_chunk_count < 3) {
+                fprintf(stderr, "[ocl-diag] WARNING: chunked Q4_0 upload on '%s' (offset=%zu, size=%zu vs total=%zu)\n",
+                        tensor->name, offset, size, ggml_nbytes(tensor));
+            }
+            skipped_chunk_count++;
+        }
+    }
+
     CL_CHECK(clEnqueueWriteBuffer(ocl.queue, ctx->mem, CL_TRUE, tensor_offset + offset, size, data, 0, nullptr, nullptr));
 }
+
+
 
 static void ggml_backend_ocl_buffer_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     auto * ctx = (ggml_backend_ocl_buffer_context *)buffer->context;
@@ -240,18 +332,23 @@ static const char * ggml_backend_ocl_buft_get_name(ggml_backend_buffer_type_t bu
     return "OpenCL-Legacy";
 }
 
+
+
 static ggml_backend_buffer_t ggml_backend_ocl_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto & ocl = get_ocl_state();
     cl_int err = CL_SUCCESS;
-    cl_mem mem = clCreateBuffer(ocl.context, CL_MEM_READ_WRITE, size, nullptr, &err);
+    size_t alloc_size = size + 4096;
+    cl_mem mem = clCreateBuffer(ocl.context, CL_MEM_READ_WRITE, alloc_size, nullptr, &err);
     if (err != CL_SUCCESS) {
-        GGML_LOG_ERROR("ggml_opencl_legacy: failed to allocate %zu MB VRAM (err=%d)\n", size / (1024 * 1024), err);
+        GGML_LOG_ERROR("ggml_opencl_legacy: failed to allocate %zu MB VRAM (err=%d)\n", alloc_size / (1024 * 1024), err);
         return nullptr;
     }
 
-    auto * ctx = new ggml_backend_ocl_buffer_context{ mem, size };
+    auto * ctx = new ggml_backend_ocl_buffer_context{ mem, alloc_size };
     return ggml_backend_buffer_init(buft, ggml_backend_ocl_buffer_i, ctx, size);
 }
+
+
 
 static size_t ggml_backend_ocl_buft_get_alignment(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
@@ -337,6 +434,69 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
     const bool is_q4_0 = (src0->type == GGML_TYPE_Q4_0);
     const bool is_q8_0 = (src0->type == GGML_TYPE_Q8_0);
     const bool is_f16  = (src0->type == GGML_TYPE_F16);
+
+    // ========================================================================
+    // 0. Coalesced Q4_0 Fast Path (Block-Major SoA Repacked Weights)
+    // ========================================================================
+    if (is_q4_0 && src0->view_src == nullptr && is_repackable_q4_0(src0)) {
+        const cl_ulong q_off       = (cl_ulong)q4_0_repacked_quants_offset(ne00, ne01);
+        const cl_ulong slice_bytes = (cl_ulong)q4_0_repacked_slice_bytes(ne00, ne01);
+
+        if (ne11 == 1) {
+            cl_kernel kernel = ocl.k_q4_0_gemv_coal;
+            int arg = 0;
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &q_off));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &slice_bytes));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+
+			size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
+            return;
+        } else {
+            cl_kernel kernel = ocl.k_q4_0_gemm_coal;
+            int arg = 0;
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &q_off));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &slice_bytes));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne12));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb11));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+
+            size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
+			return;
+        }
+    }
+
 
     // 1. Q4_0 GEMV (ne11 == 1): 1 thread per output row m (broadcast x, zero barriers)
     if (is_q4_0 && ne11 == 1) {
