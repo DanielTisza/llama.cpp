@@ -337,40 +337,35 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
     const bool is_q8_0 = (src0->type == GGML_TYPE_Q8_0);
     const bool is_f16  = (src0->type == GGML_TYPE_F16);
 
-	 // 1. Q4_0 with small batch (1..4 columns): 1 thread per output row m (broadcast x, zero barriers)
-	 if (is_q4_0 && ne11 >= 1 && ne11 <= 4) {
-		 cl_kernel kernel = ocl.k_q4_0_gemv;
-		 size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+    // 1. Q4_0 GEMV (ne11 == 1): 1 thread per output row m (broadcast x, zero barriers)
+    if (is_q4_0 && ne11 == 1) {
+        cl_kernel kernel = ocl.k_q4_0_gemv;
+        size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
 
-		 for (int c = 0; c < ne11; c++) {
-			 cl_ulong c_off1 = off1 + (cl_ulong)c * nb11;
-			 cl_ulong c_offd = offd + (cl_ulong)c * nb1;
-			 int arg = 0;
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &c_off1));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &c_offd));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne02));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
-			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
-			 CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
-		 }
-		 return;
-	 }
+        int arg = 0;
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+        return;
+    }
 
-
-    // 2. Q8_0 GEMV (ne11 == 1, e.g., LM head): 2 output rows per workgroup (64 lanes)
+    // 2. Q8_0 GEMV (ne11 == 1): 2 output rows per workgroup (64 lanes)
     if (is_q8_0 && ne11 == 1) {
         cl_kernel kernel = ocl.k_q8_0_gemv;
         int arg = 0;
@@ -449,13 +444,12 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
         if (is_q4_0) {
-            size_t local[3]  = { 32, 1, 1 };
             size_t global[3] = {
-                (((size_t)ne01 + 31) / 32) * 32,
+                (size_t)ne01,
                 (((size_t)ne11 + 3) / 4),
                 (size_t)(ne12 * ne13)
             };
-            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
         } else {
             size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
             CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));

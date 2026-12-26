@@ -45,20 +45,22 @@ inline float f16_to_f32(ushort h) {
 
 
 
+
 __kernel void mul_mat_q4_0_f32_gemm(
-    __global const uchar * src0_base, ulong src0_off,
-    __global const uchar * src1_base, ulong src1_off,
-    __global       uchar * dst_base,  ulong dst_off,
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
     int ne00, int ne01, int ne02, int ne11, int ne12,
     ulong nb01, ulong nb02, ulong nb03,
     ulong nb11, ulong nb12, ulong nb13,
     ulong nb1,  ulong nb2,  ulong nb3,
     int r2, int r3)
 {
-    int lx = get_local_id(0); // 0..31
-    int m  = get_group_id(0) * 32 + lx;
+    int m  = get_global_id(0);
     int n0 = get_global_id(1) * 4;
     int z  = get_global_id(2);
+
+    if (m >= ne01 || n0 >= ne11) return;
 
     int i12 = z % ne12;
     int i13 = z / ne12;
@@ -66,67 +68,63 @@ __kernel void mul_mat_q4_0_f32_gemm(
     int i03 = i13 / r3;
 
     int valid_cols = min(4, ne11 - n0);
-    __local float tile_x[4][32];
 
-    __global const uchar * row_ptr = (m < ne01)
-        ? (src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03)
-        : 0;
-    __global const uchar * col_base = src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13;
+    __global const uchar * restrict row_ptr  = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
+    __global const uchar * restrict col_base = src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13;
+
+    __global const float * restrict xp0 = (__global const float * restrict)(col_base + (ulong)(n0 + 0) * nb11);
+    __global const float * restrict xp1 = (valid_cols > 1) ? (__global const float * restrict)(col_base + (ulong)(n0 + 1) * nb11) : xp0;
+    __global const float * restrict xp2 = (valid_cols > 2) ? (__global const float * restrict)(col_base + (ulong)(n0 + 2) * nb11) : xp0;
+    __global const float * restrict xp3 = (valid_cols > 3) ? (__global const float * restrict)(col_base + (ulong)(n0 + 3) * nb11) : xp0;
 
     int num_blocks = ne00 >> 5;
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
-        int k_idx = (b << 5) + lx;
-        tile_x[0][lx] = (valid_cols > 0) ? ((__global const float *)(col_base + (ulong)(n0 + 0) * nb11))[k_idx] : 0.0f;
-        tile_x[1][lx] = (valid_cols > 1) ? ((__global const float *)(col_base + (ulong)(n0 + 1) * nb11))[k_idx] : 0.0f;
-        tile_x[2][lx] = (valid_cols > 2) ? ((__global const float *)(col_base + (ulong)(n0 + 2) * nb11))[k_idx] : 0.0f;
-        tile_x[3][lx] = (valid_cols > 3) ? ((__global const float *)(col_base + (ulong)(n0 + 3) * nb11))[k_idx] : 0.0f;
-        barrier(CLK_LOCAL_MEM_FENCE);
+        __global const uchar * restrict blk = row_ptr + (ulong)b * 18ul;
+        float d = vload_half(0, (__global const half *)blk);
 
-        if (m < ne01 && valid_cols > 0) {
-            __global const uchar * blk = row_ptr + (ulong)b * 18ul;
-			float d = f16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
-            __global const uchar * qs = blk + 2;
+        uchar16 q = vload16(0, blk + 2);
+        uchar16 q_lo = q & (uchar16)(0x0Fu);
+        uchar16 q_hi = q >> 4;
 
-            float4 acc0 = (float4)(0.0f), acc1 = (float4)(0.0f), acc2 = (float4)(0.0f), acc3 = (float4)(0.0f);
-            for (int j = 0; j < 4; j++) {
-                int off = j << 2;
-                uchar4 qv = vload4(0, qs + off);
-                float4 q_lo = convert_float4(qv & (uchar4)(0x0Fu)) - (float4)(8.0f);
-                float4 q_hi = convert_float4(qv >> 4)              - (float4)(8.0f);
+        float4 w0 = convert_float4(q_lo.s0123) - (float4)(8.0f);
+        float4 w1 = convert_float4(q_lo.s4567) - (float4)(8.0f);
+        float4 w2 = convert_float4(q_lo.s89ab) - (float4)(8.0f);
+        float4 w3 = convert_float4(q_lo.scdef) - (float4)(8.0f);
+        float4 w4 = convert_float4(q_hi.s0123) - (float4)(8.0f);
+        float4 w5 = convert_float4(q_hi.s4567) - (float4)(8.0f);
+        float4 w6 = convert_float4(q_hi.s89ab) - (float4)(8.0f);
+        float4 w7 = convert_float4(q_hi.scdef) - (float4)(8.0f);
 
-                acc0 = fma(q_lo, (float4)(tile_x[0][off], tile_x[0][off+1], tile_x[0][off+2], tile_x[0][off+3]), acc0);
-                acc0 = fma(q_hi, (float4)(tile_x[0][off+16], tile_x[0][off+17], tile_x[0][off+18], tile_x[0][off+19]), acc0);
+        int off = b << 5;
 
-                if (valid_cols > 1) {
-                    acc1 = fma(q_lo, (float4)(tile_x[1][off], tile_x[1][off+1], tile_x[1][off+2], tile_x[1][off+3]), acc1);
-                    acc1 = fma(q_hi, (float4)(tile_x[1][off+16], tile_x[1][off+17], tile_x[1][off+18], tile_x[1][off+19]), acc1);
-                }
-                if (valid_cols > 2) {
-                    acc2 = fma(q_lo, (float4)(tile_x[2][off], tile_x[2][off+1], tile_x[2][off+2], tile_x[2][off+3]), acc2);
-                    acc2 = fma(q_hi, (float4)(tile_x[2][off+16], tile_x[2][off+17], tile_x[2][off+18], tile_x[2][off+19]), acc2);
-                }
-                if (valid_cols > 3) {
-                    acc3 = fma(q_lo, (float4)(tile_x[3][off], tile_x[3][off+1], tile_x[3][off+2], tile_x[3][off+3]), acc3);
-                    acc3 = fma(q_hi, (float4)(tile_x[3][off+16], tile_x[3][off+17], tile_x[3][off+18], tile_x[3][off+19]), acc3);
-                }
-            }
-            sum0 += d * (acc0.x + acc0.y + acc0.z + acc0.w);
-            if (valid_cols > 1) sum1 += d * (acc1.x + acc1.y + acc1.z + acc1.w);
-            if (valid_cols > 2) sum2 += d * (acc2.x + acc2.y + acc2.z + acc2.w);
-            if (valid_cols > 3) sum3 += d * (acc3.x + acc3.y + acc3.z + acc3.w);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+        #define DOT_COL(xp, s_var) do { \
+            __global const float * restrict xb = (xp) + off; \
+            float4 acc = (float4)(0.0f); \
+            acc = fma(w0, vload4(0, xb), acc); \
+            acc = fma(w1, vload4(1, xb), acc); \
+            acc = fma(w2, vload4(2, xb), acc); \
+            acc = fma(w3, vload4(3, xb), acc); \
+            acc = fma(w4, vload4(4, xb), acc); \
+            acc = fma(w5, vload4(5, xb), acc); \
+            acc = fma(w6, vload4(6, xb), acc); \
+            acc = fma(w7, vload4(7, xb), acc); \
+            s_var = fma(d, (acc.x + acc.y) + (acc.z + acc.w), s_var); \
+        } while (0)
+
+        DOT_COL(xp0, sum0);
+        if (valid_cols > 1) DOT_COL(xp1, sum1);
+        if (valid_cols > 2) DOT_COL(xp2, sum2);
+        if (valid_cols > 3) DOT_COL(xp3, sum3);
+        #undef DOT_COL
     }
 
-    if (m < ne01) {
-        __global uchar * d_base = dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3;
-        if (valid_cols > 0) ((__global float *)(d_base + (ulong)(n0 + 0) * nb1))[m] = sum0;
-        if (valid_cols > 1) ((__global float *)(d_base + (ulong)(n0 + 1) * nb1))[m] = sum1;
-        if (valid_cols > 2) ((__global float *)(d_base + (ulong)(n0 + 2) * nb1))[m] = sum2;
-        if (valid_cols > 3) ((__global float *)(d_base + (ulong)(n0 + 3) * nb1))[m] = sum3;
-    }
+    __global uchar * d_base = dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3;
+    ((__global float *)(d_base + (ulong)(n0 + 0) * nb1))[m] = sum0;
+    if (valid_cols > 1) ((__global float *)(d_base + (ulong)(n0 + 1) * nb1))[m] = sum1;
+    if (valid_cols > 2) ((__global float *)(d_base + (ulong)(n0 + 2) * nb1))[m] = sum2;
+    if (valid_cols > 3) ((__global float *)(d_base + (ulong)(n0 + 3) * nb1))[m] = sum3;
 }
 
 
