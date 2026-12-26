@@ -3,6 +3,21 @@
 static const char * OCL_LEGACY_KERNELS_SRC = R"CLC(
 #pragma OPENCL EXTENSION cl_khr_byte_addressable_store : enable
 
+inline ushort f32_to_f16(float val) {
+    uint x = as_uint(val);
+    uint sign = (x >> 16) & 0x8000u;
+    int  exp  = ((int)((x >> 23) & 0xFFu)) - 127 + 15;
+    uint mant = (x >> 13) & 0x03FFu;
+    if (exp <= 0) {
+        if (exp < -10) return (ushort)sign;
+        mant = (mant | 0x0400u) >> (1 - exp);
+        return (ushort)(sign | mant);
+    } else if (exp >= 31) {
+        return (ushort)(sign | 0x7C00u | (mant ? 1u : 0u));
+    }
+    return (ushort)(sign | ((uint)exp << 10) | mant);
+}
+
 inline float f16_to_f32(ushort h) {
     uint sign = ((uint)(h & 0x8000u)) << 16;
     uint exp  = (h >> 10) & 0x1Fu;
@@ -28,80 +43,7 @@ inline float f16_to_f32(ushort h) {
     return as_float(f);
 }
 
-__kernel void mul_mat_q4_0_f32_gemv(
-    __global const uchar * src0_base, ulong src0_off,
-    __global const uchar * src1_base, ulong src1_off,
-    __global       uchar * dst_base,  ulong dst_off,
-    int ne00, int ne01, int ne02,
-    ulong nb01, ulong nb02, ulong nb03,
-    ulong nb12, ulong nb13,
-    ulong nb2,  ulong nb3,
-    int r2, int r3)
-{
-    int m   = get_group_id(0);
-    int i12 = get_group_id(1);
-    int i13 = get_group_id(2);
-    int lid = get_local_id(0);
 
-    if (m >= ne01) return;
-
-    int i02 = i12 / r2;
-    int i03 = i13 / r3;
-
-    __global const uchar * row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
-    __global const float * x_ptr   = (__global const float *)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
-
-    int num_blocks = ne00 >> 5;
-    float sum = 0.0f;
-
-    for (int b = lid; b < num_blocks; b += 64) {
-        __global const uchar * blk = row_ptr + (ulong)b * 18ul;
-        ushort d_bits = (ushort)blk[0] | ((ushort)blk[1] << 8);
-        float d = f16_to_f32(d_bits);
-
-        __global const uchar * qs = blk + 2;
-        __global const float * xb = x_ptr + (b << 5);
-
-        float4 acc = (float4)(0.0f);
-
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int off = j << 2;
-            uchar4 qv = vload4(0, qs + off);
-
-            float4 q_lo = convert_float4(qv & (uchar4)(0x0Fu)) - (float4)(8.0f);
-            float4 q_hi = convert_float4(qv >> 4)              - (float4)(8.0f);
-
-            float4 x_lo = vload4(0, xb + off);
-            float4 x_hi = vload4(0, xb + 16 + off);
-
-            acc = fma(q_lo, x_lo, acc);
-            acc = fma(q_hi, x_hi, acc);
-        }
-
-        sum += d * (acc.x + acc.y + acc.z + acc.w);
-    }
-
-    __local float lsum[64];
-    lsum[lid] = sum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if (lid < 32) lsum[lid] += lsum[lid + 32];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid < 16) lsum[lid] += lsum[lid + 16];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid < 8)  lsum[lid] += lsum[lid + 8];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid < 4)  lsum[lid] += lsum[lid + 4];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid < 2)  lsum[lid] += lsum[lid + 2];
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if (lid == 0) {
-        __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-        dst_ptr[m] = lsum[0] + lsum[1];
-    }
-}
 
 __kernel void mul_mat_q4_0_f32_gemm(
     __global const uchar * src0_base, ulong src0_off,
@@ -113,54 +55,475 @@ __kernel void mul_mat_q4_0_f32_gemm(
     ulong nb1,  ulong nb2,  ulong nb3,
     int r2, int r3)
 {
-    int m = get_global_id(0);
-    int n = get_global_id(1);
-    int z = get_global_id(2);
-
-    if (m >= ne01 || n >= ne11) return;
+    int lx = get_local_id(0); // 0..31
+    int m  = get_group_id(0) * 32 + lx;
+    int n0 = get_global_id(1) * 4;
+    int z  = get_global_id(2);
 
     int i12 = z % ne12;
     int i13 = z / ne12;
     int i02 = i12 / r2;
     int i03 = i13 / r3;
 
-    __global const uchar * row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
-    __global const float * col_ptr = (__global const float *)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+    int valid_cols = min(4, ne11 - n0);
+    __local float tile_x[4][32];
+
+    __global const uchar * row_ptr = (m < ne01)
+        ? (src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03)
+        : 0;
+    __global const uchar * col_base = src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13;
+
+    int num_blocks = ne00 >> 5;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+
+    for (int b = 0; b < num_blocks; b++) {
+        int k_idx = (b << 5) + lx;
+        tile_x[0][lx] = (valid_cols > 0) ? ((__global const float *)(col_base + (ulong)(n0 + 0) * nb11))[k_idx] : 0.0f;
+        tile_x[1][lx] = (valid_cols > 1) ? ((__global const float *)(col_base + (ulong)(n0 + 1) * nb11))[k_idx] : 0.0f;
+        tile_x[2][lx] = (valid_cols > 2) ? ((__global const float *)(col_base + (ulong)(n0 + 2) * nb11))[k_idx] : 0.0f;
+        tile_x[3][lx] = (valid_cols > 3) ? ((__global const float *)(col_base + (ulong)(n0 + 3) * nb11))[k_idx] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (m < ne01 && valid_cols > 0) {
+            __global const uchar * blk = row_ptr + (ulong)b * 18ul;
+			float d = f16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
+            __global const uchar * qs = blk + 2;
+
+            float4 acc0 = (float4)(0.0f), acc1 = (float4)(0.0f), acc2 = (float4)(0.0f), acc3 = (float4)(0.0f);
+            for (int j = 0; j < 4; j++) {
+                int off = j << 2;
+                uchar4 qv = vload4(0, qs + off);
+                float4 q_lo = convert_float4(qv & (uchar4)(0x0Fu)) - (float4)(8.0f);
+                float4 q_hi = convert_float4(qv >> 4)              - (float4)(8.0f);
+
+                acc0 = fma(q_lo, (float4)(tile_x[0][off], tile_x[0][off+1], tile_x[0][off+2], tile_x[0][off+3]), acc0);
+                acc0 = fma(q_hi, (float4)(tile_x[0][off+16], tile_x[0][off+17], tile_x[0][off+18], tile_x[0][off+19]), acc0);
+
+                if (valid_cols > 1) {
+                    acc1 = fma(q_lo, (float4)(tile_x[1][off], tile_x[1][off+1], tile_x[1][off+2], tile_x[1][off+3]), acc1);
+                    acc1 = fma(q_hi, (float4)(tile_x[1][off+16], tile_x[1][off+17], tile_x[1][off+18], tile_x[1][off+19]), acc1);
+                }
+                if (valid_cols > 2) {
+                    acc2 = fma(q_lo, (float4)(tile_x[2][off], tile_x[2][off+1], tile_x[2][off+2], tile_x[2][off+3]), acc2);
+                    acc2 = fma(q_hi, (float4)(tile_x[2][off+16], tile_x[2][off+17], tile_x[2][off+18], tile_x[2][off+19]), acc2);
+                }
+                if (valid_cols > 3) {
+                    acc3 = fma(q_lo, (float4)(tile_x[3][off], tile_x[3][off+1], tile_x[3][off+2], tile_x[3][off+3]), acc3);
+                    acc3 = fma(q_hi, (float4)(tile_x[3][off+16], tile_x[3][off+17], tile_x[3][off+18], tile_x[3][off+19]), acc3);
+                }
+            }
+            sum0 += d * (acc0.x + acc0.y + acc0.z + acc0.w);
+            if (valid_cols > 1) sum1 += d * (acc1.x + acc1.y + acc1.z + acc1.w);
+            if (valid_cols > 2) sum2 += d * (acc2.x + acc2.y + acc2.z + acc2.w);
+            if (valid_cols > 3) sum3 += d * (acc3.x + acc3.y + acc3.z + acc3.w);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (m < ne01) {
+        __global uchar * d_base = dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3;
+        if (valid_cols > 0) ((__global float *)(d_base + (ulong)(n0 + 0) * nb1))[m] = sum0;
+        if (valid_cols > 1) ((__global float *)(d_base + (ulong)(n0 + 1) * nb1))[m] = sum1;
+        if (valid_cols > 2) ((__global float *)(d_base + (ulong)(n0 + 2) * nb1))[m] = sum2;
+        if (valid_cols > 3) ((__global float *)(d_base + (ulong)(n0 + 3) * nb1))[m] = sum3;
+    }
+}
+
+
+
+inline float dot_q4_0_4uint(float d, uint q0, uint q1, uint q2, uint q3, __global const float * restrict xb) {
+    uchar4 b0 = as_uchar4(q0);
+    uchar4 b1 = as_uchar4(q1);
+    uchar4 b2 = as_uchar4(q2);
+    uchar4 b3 = as_uchar4(q3);
+
+    float4 acc = (float4)(0.0f);
+    acc = fma(convert_float4(b0 & (uchar4)(0x0Fu)) - (float4)(8.0f), vload4(0, xb),      acc);
+    acc = fma(convert_float4(b0 >> 4)              - (float4)(8.0f), vload4(0, xb + 16), acc);
+    acc = fma(convert_float4(b1 & (uchar4)(0x0Fu)) - (float4)(8.0f), vload4(0, xb + 4),  acc);
+    acc = fma(convert_float4(b1 >> 4)              - (float4)(8.0f), vload4(0, xb + 20), acc);
+    acc = fma(convert_float4(b2 & (uchar4)(0x0Fu)) - (float4)(8.0f), vload4(0, xb + 8),  acc);
+    acc = fma(convert_float4(b2 >> 4)              - (float4)(8.0f), vload4(0, xb + 24), acc);
+    acc = fma(convert_float4(b3 & (uchar4)(0x0Fu)) - (float4)(8.0f), vload4(0, xb + 12), acc);
+    acc = fma(convert_float4(b3 >> 4)              - (float4)(8.0f), vload4(0, xb + 28), acc);
+    return d * (acc.x + acc.y + acc.z + acc.w);
+}
+
+
+
+
+
+__kernel void mul_mat_q4_0_f32_gemv(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m   = get_global_id(0);
+    int i12 = get_global_id(1);
+    int i13 = get_global_id(2);
+    if (m >= ne01) return;
+
+    int i02 = i12 / r2;
+    int i03 = i13 / r3;
+
+    __global const uchar * restrict row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
+    __global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
     int num_blocks = ne00 >> 5;
     float sum = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
-        __global const uchar * blk = row_ptr + (ulong)b * 18ul;
-        ushort d_bits = (ushort)blk[0] | ((ushort)blk[1] << 8);
-        float d = f16_to_f32(d_bits);
+        __global const uchar * restrict blk = row_ptr + (ulong)b * 18ul;
+        float d = vload_half(0, (__global const half *)blk);
+        __global const float * restrict xb = x_ptr + (b << 5);
 
-        __global const uchar * qs = blk + 2;
-        __global const float * xb = col_ptr + (b << 5);
+        uchar16 q = vload16(0, blk + 2);
+        uchar16 q_lo = q & (uchar16)(0x0Fu);
+        uchar16 q_hi = q >> 4;
+
+        float4 x0 = vload4(0, xb);
+        float4 x1 = vload4(1, xb);
+        float4 x2 = vload4(2, xb);
+        float4 x3 = vload4(3, xb);
+        float4 x4 = vload4(4, xb);
+        float4 x5 = vload4(5, xb);
+        float4 x6 = vload4(6, xb);
+        float4 x7 = vload4(7, xb);
+
+        float4 sx = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
 
         float4 acc = (float4)(0.0f);
+        acc = fma(convert_float4(q_lo.s0123), x0, acc);
+        acc = fma(convert_float4(q_lo.s4567), x1, acc);
+        acc = fma(convert_float4(q_lo.s89ab), x2, acc);
+        acc = fma(convert_float4(q_lo.scdef), x3, acc);
+        acc = fma(convert_float4(q_hi.s0123), x4, acc);
+        acc = fma(convert_float4(q_hi.s4567), x5, acc);
+        acc = fma(convert_float4(q_hi.s89ab), x6, acc);
+        acc = fma(convert_float4(q_hi.scdef), x7, acc);
 
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int off = j << 2;
-            uchar4 qv = vload4(0, qs + off);
-
-            float4 q_lo = convert_float4(qv & (uchar4)(0x0Fu)) - (float4)(8.0f);
-            float4 q_hi = convert_float4(qv >> 4)              - (float4)(8.0f);
-
-            float4 x_lo = vload4(0, xb + off);
-            float4 x_hi = vload4(0, xb + 16 + off);
-
-            acc = fma(q_lo, x_lo, acc);
-            acc = fma(q_hi, x_hi, acc);
-        }
-
-        sum += d * (acc.x + acc.y + acc.z + acc.w);
+        float dot_qx = (acc.x + acc.y) + (acc.z + acc.w);
+        sum = fma(d, dot_qx - 8.0f * sum_x, sum);
     }
 
-    __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+    __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
     dst_ptr[m] = sum;
 }
+
+
+
+__kernel void mul_mat_q4_0_f32_gemv_1t_per_row(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m   = get_global_id(0);
+    int i12 = get_global_id(1);
+    int i13 = get_global_id(2);
+    if (m >= ne01) return;
+
+    int i02 = i12 / r2;
+    int i03 = i13 / r3;
+
+    __global const uchar * restrict row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
+    __global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+
+    int num_blocks = ne00 >> 5;
+    float sum = 0.0f;
+
+    // All 64 threads in a wavefront process the SAME block b at the SAME time -> x_ptr is broadcast once!
+    for (int b = 0; b < num_blocks; b++) {
+        __global const uchar * restrict blk = row_ptr + (ulong)b * 18ul;
+        float d = vload_half(0, (__global const half *)blk);
+        __global const float * restrict xb = x_ptr + (b << 5);
+
+        uchar16 q = vload16(0, blk + 2);
+        uchar16 q_lo = q & (uchar16)(0x0Fu);
+        uchar16 q_hi = q >> 4;
+
+        float4 x0 = vload4(0, xb);
+        float4 x1 = vload4(1, xb);
+        float4 x2 = vload4(2, xb);
+        float4 x3 = vload4(3, xb);
+        float4 x4 = vload4(4, xb);
+        float4 x5 = vload4(5, xb);
+        float4 x6 = vload4(6, xb);
+        float4 x7 = vload4(7, xb);
+
+        float4 sx = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+        float4 acc = (float4)(0.0f);
+        acc = fma(convert_float4(q_lo.s0123), x0, acc);
+        acc = fma(convert_float4(q_lo.s4567), x1, acc);
+        acc = fma(convert_float4(q_lo.s89ab), x2, acc);
+        acc = fma(convert_float4(q_lo.scdef), x3, acc);
+        acc = fma(convert_float4(q_hi.s0123), x4, acc);
+        acc = fma(convert_float4(q_hi.s4567), x5, acc);
+        acc = fma(convert_float4(q_hi.s89ab), x6, acc);
+        acc = fma(convert_float4(q_hi.scdef), x7, acc);
+
+        float dot_qx = (acc.x + acc.y) + (acc.z + acc.w);
+        sum = fma(d, dot_qx - 8.0f * sum_x, sum);
+    }
+
+    __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+    dst_ptr[m] = sum;
+}
+
+
+__kernel void mul_mat_q4_0_f32_gemv_coalesced(
+    __global const half  * restrict scales,
+    __global const uint4 * restrict quants,
+    __global const float * restrict x_ptr,
+    __global       float * restrict dst_ptr,
+    int ne00, int ne01)
+{
+    int m = get_global_id(0);
+    if (m >= ne01) return;
+
+    int num_blocks = ne00 >> 5;
+    float sum = 0.0f;
+
+    for (int b = 0; b < num_blocks; b++) {
+        int idx = b * ne01 + m;
+        // 100% coalesced across all 64 lanes in the wavefront!
+        float d  = vload_half(idx, scales);
+        uint4 q4 = quants[idx];
+
+        __global const float * restrict xb = x_ptr + (b << 5);
+        float4 x0 = vload4(0, xb);
+        float4 x1 = vload4(1, xb);
+        float4 x2 = vload4(2, xb);
+        float4 x3 = vload4(3, xb);
+        float4 x4 = vload4(4, xb);
+        float4 x5 = vload4(5, xb);
+        float4 x6 = vload4(6, xb);
+        float4 x7 = vload4(7, xb);
+
+        float4 sx = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+        uchar4 c0 = as_uchar4(q4.x);
+        uchar4 c1 = as_uchar4(q4.y);
+        uchar4 c2 = as_uchar4(q4.z);
+        uchar4 c3 = as_uchar4(q4.w);
+
+        float4 acc = (float4)(0.0f);
+        acc = fma(convert_float4(c0 & (uchar4)(0x0Fu)), x0, acc);
+        acc = fma(convert_float4(c1 & (uchar4)(0x0Fu)), x1, acc);
+        acc = fma(convert_float4(c2 & (uchar4)(0x0Fu)), x2, acc);
+        acc = fma(convert_float4(c3 & (uchar4)(0x0Fu)), x3, acc);
+        acc = fma(convert_float4(c0 >> 4),              x4, acc);
+        acc = fma(convert_float4(c1 >> 4),              x5, acc);
+        acc = fma(convert_float4(c2 >> 4),              x6, acc);
+        acc = fma(convert_float4(c3 >> 4),              x7, acc);
+
+        float dot_qx = (acc.x + acc.y) + (acc.z + acc.w);
+        sum = fma(d, dot_qx - 8.0f * sum_x, sum);
+    }
+
+    dst_ptr[m] = sum;
+}
+
+
+
+
+__kernel void mul_mat_q4_0_f32_gemv_fast(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int lid     = get_local_id(0);   // 0..63
+    int sub_row = lid >> 5;          // 0 or 1
+    int lane    = lid & 31;          // 0..31
+    int m       = get_group_id(0) * 2 + sub_row;
+    int i12     = get_group_id(1);
+    int i13     = get_group_id(2);
+
+    int i02 = i12 / r2;
+    int i03 = i13 / r3;
+
+    float sum = 0.0f;
+    if (m < ne01) {
+        __global const uchar * restrict row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
+        __global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+
+        int num_blocks = ne00 >> 5;
+        for (int b = lane; b < num_blocks; b += 32) {
+            __global const uchar * restrict blk = row_ptr + (ulong)b * 18ul;
+            // Hardware 1-cycle FP16 load!
+            float d = vload_half(0, (__global const half *)blk);
+            __global const float * restrict xb = x_ptr + (b << 5);
+
+            // Read 16 bytes of nibbles in one coalesced vload16
+            uchar16 q = vload16(0, blk + 2);
+            uchar16 q_lo = q & (uchar16)(0x0Fu);
+            uchar16 q_hi = q >> 4;
+
+            // Load 32 floats of x into 8 float4 registers
+            float4 x0 = vload4(0, xb);
+            float4 x1 = vload4(1, xb);
+            float4 x2 = vload4(2, xb);
+            float4 x3 = vload4(3, xb);
+            float4 x4 = vload4(4, xb);
+            float4 x5 = vload4(5, xb);
+            float4 x6 = vload4(6, xb);
+            float4 x7 = vload4(7, xb);
+
+            // Compute sum(x) once so we don't subtract 8.0f 32 times!
+            float4 sx = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+            float4 acc = (float4)(0.0f);
+            acc = fma(convert_float4(q_lo.s0123), x0, acc);
+            acc = fma(convert_float4(q_lo.s4567), x1, acc);
+            acc = fma(convert_float4(q_lo.s89ab), x2, acc);
+            acc = fma(convert_float4(q_lo.scdef), x3, acc);
+            acc = fma(convert_float4(q_hi.s0123), x4, acc);
+            acc = fma(convert_float4(q_hi.s4567), x5, acc);
+            acc = fma(convert_float4(q_hi.s89ab), x6, acc);
+            acc = fma(convert_float4(q_hi.scdef), x7, acc);
+
+            float dot_qx = (acc.x + acc.y) + (acc.z + acc.w);
+            sum = fma(d, dot_qx - 8.0f * sum_x, sum);
+        }
+    }
+
+    __local float lsum[64];
+    lsum[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane < 16) lsum[lid] += lsum[lid + 16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8)  lsum[lid] += lsum[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4)  lsum[lid] += lsum[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2)  lsum[lid] += lsum[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane == 0 && m < ne01) {
+        __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+        dst_ptr[m] = lsum[lid] + lsum[lid + 1];
+    }
+}
+
+
+
+__kernel void mul_mat_q8_0_f32_gemv(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int lid     = get_local_id(0);   // 0..63
+    int sub_row = lid >> 5;          // 0 or 1
+    int lane    = lid & 31;          // 0..31
+    int m       = get_group_id(0) * 2 + sub_row;
+    int i12     = get_group_id(1);
+    int i13     = get_group_id(2);
+
+    int i02 = i12 / r2;
+    int i03 = i13 / r3;
+
+    float sum = 0.0f;
+    if (m < ne01) {
+        __global const uchar * restrict row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
+        __global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+
+        int num_blocks = ne00 >> 5;
+        for (int b = lane; b < num_blocks; b += 32) {
+            __global const uchar * restrict blk = row_ptr + (ulong)b * 34ul;
+            float d = f16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
+            __global const uchar * restrict qs = blk + 2;
+            __global const float * restrict xb = x_ptr + (b << 5);
+
+            uchar16 q16_0 = vload16(0, qs);
+            uchar16 q16_1 = vload16(1, qs);
+            char16  c0    = as_char16(q16_0);
+            char16  c1    = as_char16(q16_1);
+
+            float4 acc = (float4)(0.0f);
+            acc = fma(convert_float4(c0.s0123), vload4(0, xb),      acc);
+            acc = fma(convert_float4(c0.s4567), vload4(0, xb + 4),  acc);
+            acc = fma(convert_float4(c0.s89ab), vload4(0, xb + 8),  acc);
+            acc = fma(convert_float4(c0.scdef), vload4(0, xb + 12), acc);
+            acc = fma(convert_float4(c1.s0123), vload4(0, xb + 16), acc);
+            acc = fma(convert_float4(c1.s4567), vload4(0, xb + 20), acc);
+            acc = fma(convert_float4(c1.s89ab), vload4(0, xb + 24), acc);
+            acc = fma(convert_float4(c1.scdef), vload4(0, xb + 28), acc);
+            sum += d * (acc.x + acc.y + acc.z + acc.w);
+        }
+    }
+
+    __local float lsum[64];
+    lsum[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane < 16) lsum[lid] += lsum[lid + 16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 8)  lsum[lid] += lsum[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 4)  lsum[lid] += lsum[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 2)  lsum[lid] += lsum[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lane == 0 && m < ne01) {
+        __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+        dst_ptr[m] = lsum[lid] + lsum[lid + 1];
+    }
+}
+
+
+
+__kernel void op_get_rows_f32_f32(
+    __global const uchar * src0_base, ulong src0_off,
+    __global const uchar * src1_base, ulong src1_off,
+    __global       uchar * dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    int ne10, int ne11, int ne12,
+    ulong nb10, ulong nb11, ulong nb12,
+    ulong nb1,  ulong nb2,  ulong nb3)
+{
+    int i0  = get_global_id(0);
+    int row = get_global_id(1);
+    if (i0 >= ne00) return;
+
+    int i10 = row % ne10;
+    int t1  = row / ne10;
+    int i11 = t1 % ne11;
+    int i12 = t1 / ne11;
+    if (i12 >= ne12) return;
+
+    int src_row = *(__global const int *)(src1_base + src1_off + (ulong)i10*nb10 + (ulong)i11*nb11 + (ulong)i12*nb12);
+    __global const float * row_ptr = (__global const float *)(src0_base + src0_off + (ulong)src_row*nb01 + (ulong)i11*nb02 + (ulong)i12*nb03);
+    __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)i10*nb1 + (ulong)i11*nb2 + (ulong)i12*nb3);
+    dst_ptr[i0] = row_ptr[i0];
+}
+
 
 __kernel void mul_mat_f32_f32_gemv(
     __global const uchar * src0_base, ulong src0_off,
@@ -221,6 +584,7 @@ __kernel void mul_mat_f32_f32_gemv(
     }
 }
 
+
 __kernel void mul_mat_f32_f32_gemm(
     __global const uchar * src0_base, ulong src0_off,
     __global const uchar * src1_base, ulong src1_off,
@@ -263,6 +627,88 @@ __kernel void mul_mat_f32_f32_gemm(
     __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
     dst_ptr[m] = sum;
 }
+
+
+__kernel void mul_mat_f16_f32_gemv(
+    __global const uchar * src0_base, ulong src0_off,
+    __global const uchar * src1_base, ulong src1_off,
+    __global       uchar * dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m   = get_group_id(0);
+    int i12 = get_group_id(1);
+    int i13 = get_group_id(2);
+    int lid = get_local_id(0);
+    if (m >= ne01) return;
+
+    int i02 = i12 / r2;
+    int i03 = i13 / r3;
+
+    __global const ushort * row_ptr = (__global const ushort *)(src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03);
+    __global const float  * x_ptr   = (__global const float  *)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+
+    float sum = 0.0f;
+    for (int k = lid; k < ne00; k += 64) {
+        sum = fma(f16_to_f32(row_ptr[k]), x_ptr[k], sum);
+    }
+
+    __local float lsum[64];
+    lsum[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 32) lsum[lid] += lsum[lid + 32];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) lsum[lid] += lsum[lid + 16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 8)  lsum[lid] += lsum[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 4)  lsum[lid] += lsum[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 2)  lsum[lid] += lsum[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid == 0) {
+        __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+        dst_ptr[m] = lsum[0] + lsum[1];
+    }
+}
+
+__kernel void mul_mat_f16_f32_gemm(
+    __global const uchar * src0_base, ulong src0_off,
+    __global const uchar * src1_base, ulong src1_off,
+    __global       uchar * dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02, int ne11, int ne12,
+    ulong nb01, ulong nb02, ulong nb03,
+    ulong nb11, ulong nb12, ulong nb13,
+    ulong nb1,  ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m = get_global_id(0);
+    int n = get_global_id(1);
+    int z = get_global_id(2);
+    if (m >= ne01 || n >= ne11) return;
+
+    int i12 = z % ne12;
+    int i13 = z / ne12;
+    int i02 = i12 / r2;
+    int i03 = i13 / r3;
+
+    __global const ushort * row_ptr = (__global const ushort *)(src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03);
+    __global const float  * col_ptr = (__global const float  *)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+
+    float sum = 0.0f;
+    for (int k = 0; k < ne00; k++) {
+        sum = fma(f16_to_f32(row_ptr[k]), col_ptr[k], sum);
+    }
+
+    __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+    dst_ptr[m] = sum;
+}
+
+
 
 __kernel void op_add_f32(
     __global const uchar * src0_base, ulong src0_off,
@@ -352,31 +798,100 @@ __kernel void op_gelu_f32(
     dp[idx] = 0.5f * x * (1.0f + tanh(inner));
 }
 
-__kernel void op_rms_norm_f32(
+
+
+__kernel void op_glu_f32(
     __global const uchar * src0_base, ulong src0_off,
+    __global const uchar * src1_base, ulong src1_off,
     __global       uchar * dst_base,  ulong dst_off,
+    int has_src1, int swapped, int glu_op,
+    int ne0, int ne1, int ne2, int ne3,
+    ulong nb00, ulong nb01, ulong nb02, ulong nb03,
+    ulong nb10, ulong nb11, ulong nb12, ulong nb13,
+    ulong nb0,  ulong nb1,  ulong nb2,  ulong nb3)
+{
+    int idx = get_global_id(0);
+    int total = ne0 * ne1 * ne2 * ne3;
+    if (idx >= total) return;
+
+    int i0 = idx % ne0;
+    int t1 = idx / ne0;
+    int i1 = t1 % ne1;
+    int t2 = t1 / ne1;
+    int i2 = t2 % ne2;
+    int i3 = t2 / ne2;
+
+    float x, g;
+    if (has_src1) {
+        x = *(__global const float *)(src0_base + src0_off + (ulong)i0*nb00 + (ulong)i1*nb01 + (ulong)i2*nb02 + (ulong)i3*nb03);
+        g = *(__global const float *)(src1_base + src1_off + (ulong)i0*nb10 + (ulong)i1*nb11 + (ulong)i2*nb12 + (ulong)i3*nb13);
+    } else {
+        int i0_a = swapped ? (i0 + ne0) : i0;
+        int i0_b = swapped ? i0 : (i0 + ne0);
+        x = *(__global const float *)(src0_base + src0_off + (ulong)i0_a*nb00 + (ulong)i1*nb01 + (ulong)i2*nb02 + (ulong)i3*nb03);
+        g = *(__global const float *)(src0_base + src0_off + (ulong)i0_b*nb00 + (ulong)i1*nb01 + (ulong)i2*nb02 + (ulong)i3*nb03);
+    }
+
+    // glu_op: 0=REGLU, 1=GEGLU, 2=SWIGLU, 3=GEGLU_ERF, 4=GEGLU_QUICK
+    float act;
+    if (glu_op == 2) { // SWIGLU
+        act = x / (1.0f + exp(-x));
+    } else if (glu_op == 0) { // REGLU
+        act = max(0.0f, x);
+    } else if (glu_op == 3) { // GEGLU_ERF (used by Gemma 3)
+        act = 0.5f * x * (1.0f + erf(x * 0.7071067811865475f));
+    } else { // GEGLU / GEGLU_QUICK
+        float inner = 0.7978845608028654f * x * (1.0f + 0.044715f * x * x);
+        act = 0.5f * x * (1.0f + tanh(inner));
+    }
+
+    *(__global float *)(dst_base + dst_off + (ulong)i0*nb0 + (ulong)i1*nb1 + (ulong)i2*nb2 + (ulong)i3*nb3) = act * g;
+}
+
+
+
+__kernel void op_rms_norm_f32(
+    __global const uchar * src_base, ulong src_off,
+    __global       uchar * dst_base, ulong dst_off,
     int ne00, int ne01, int ne02,
     ulong nb01, ulong nb02, ulong nb03,
     ulong nb1,  ulong nb2,  ulong nb3,
     float eps)
 {
-    int row = get_global_id(0);
-    int i1 = row % ne01;
-    int t2 = row / ne01;
-    int i2 = t2 % ne02;
-    int i3 = t2 / ne02;
+    int i01 = get_group_id(0);
+    int i02 = get_group_id(1);
+    int i03 = get_group_id(2);
+    int lid = get_local_id(0);
 
-    __global const float * sp = (__global const float *)(src0_base + src0_off + (ulong)i1*nb01 + (ulong)i2*nb02 + (ulong)i3*nb03);
-    __global       float * dp = (__global       float *)(dst_base  + dst_off  + (ulong)i1*nb1  + (ulong)i2*nb2  + (ulong)i3*nb3);
+    __global const float * x = (__global const float *)(src_base + src_off + (ulong)i01 * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03);
+    __global       float * y = (__global       float *)(dst_base + dst_off + (ulong)i01 * nb1  + (ulong)i02 * nb2  + (ulong)i03 * nb3);
 
-    float sum_sq = 0.0f;
-    for (int i = 0; i < ne00; i++) {
-        float v = sp[i];
-        sum_sq = fma(v, v, sum_sq);
+    float sum = 0.0f;
+    for (int i = lid; i < ne00; i += 64) {
+        float v = x[i];
+        sum += v * v;
     }
-    float scale = rsqrt(sum_sq / (float)ne00 + eps);
-    for (int i = 0; i < ne00; i++) {
-        dp[i] = sp[i] * scale;
+
+    __local float lsum[64];
+    lsum[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < 32) lsum[lid] += lsum[lid + 32];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) lsum[lid] += lsum[lid + 16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 8)  lsum[lid] += lsum[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 4)  lsum[lid] += lsum[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 2)  lsum[lid] += lsum[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float mean  = (lsum[0] + lsum[1]) / (float)ne00;
+    float scale = rsqrt(mean + eps);
+
+    for (int i = lid; i < ne00; i += 64) {
+        y[i] = x[i] * scale;
     }
 }
 
@@ -384,7 +899,7 @@ __kernel void op_rope_f32(
     __global const uchar * src0_base, ulong src0_off,
     __global const uchar * src1_base, ulong src1_off,
     __global       uchar * dst_base,  ulong dst_off,
-    int ne00, int ne01, int ne02, int ne03,
+    int ne00, int ne01, int ne02, int ne03, int ne10,
     ulong nb01, ulong nb02, ulong nb03,
     ulong nb1,  ulong nb2,  ulong nb3,
     int n_dims, int is_neox, float freq_base, float freq_scale)
@@ -401,7 +916,9 @@ __kernel void op_rope_f32(
     if (i3 >= ne03) return;
 
     __global const int * pos_ptr = (__global const int *)(src1_base + src1_off);
-    float pos = (float)pos_ptr[i2];
+    int pos_idx = (ne10 == ne02) ? i2 : i1;
+    if (pos_idx >= ne10) pos_idx = 0;
+    float pos = (float)pos_ptr[pos_idx];
 
     float exponent = -2.0f * (float)pair / (float)n_dims;
     float theta = pos * freq_scale * pow(freq_base, exponent);
@@ -425,6 +942,8 @@ __kernel void op_rope_f32(
         }
     }
 }
+
+
 
 __kernel void op_soft_max_f32(
     __global const uchar * src0_base, ulong src0_off,
@@ -480,5 +999,115 @@ __kernel void op_soft_max_f32(
         dp[i] *= inv_sum;
     }
 }
+
+__kernel void op_cpy_f32(
+    __global const uchar * src0_base, ulong src0_off,
+    __global       uchar * dst_base,  ulong dst_off,
+    int src_is_f16, int dst_is_f16,
+    int ne00, int ne01, int ne02, int ne03,
+    ulong nb00, ulong nb01, ulong nb02, ulong nb03,
+    ulong nb0,  ulong nb1,  ulong nb2,  ulong nb3)
+{
+    int idx = get_global_id(0);
+    int total = ne00 * ne01 * ne02 * ne03;
+    if (idx >= total) return;
+
+    int i0 = idx % ne00;
+    int t1 = idx / ne00;
+    int i1 = t1 % ne01;
+    int t2 = t1 / ne01;
+    int i2 = t2 % ne02;
+    int i3 = t2 / ne02;
+
+    __global const uchar * src_addr = src0_base + src0_off + (ulong)i0*nb00 + (ulong)i1*nb01 + (ulong)i2*nb02 + (ulong)i3*nb03;
+    __global       uchar * dst_addr = dst_base  + dst_off  + (ulong)i0*nb0  + (ulong)i1*nb1  + (ulong)i2*nb2  + (ulong)i3*nb3;
+
+    float v = src_is_f16
+        ? f16_to_f32(*(__global const ushort *)src_addr)
+        : *(__global const float *)src_addr;
+
+    if (dst_is_f16) {
+        *(__global ushort *)dst_addr = f32_to_f16(v);
+    } else {
+        *(__global float *)dst_addr = v;
+    }
+}
+
+
+
+__kernel void op_set_rows_f32(
+    __global const uchar * src0_base, ulong src0_off,
+    __global const uchar * src1_base, ulong src1_off,
+    __global       uchar * dst_base,  ulong dst_off,
+    int idx_is_i64, int dst_is_f16,
+    int ne00, int ne01, int ne02, int ne03,
+    ulong nb00, ulong nb01, ulong nb02, ulong nb03,
+    int ne10, int ne11, int ne12,
+    ulong nb10, ulong nb11, ulong nb12,
+    ulong nb0,  ulong nb1,  ulong nb2,  ulong nb3)
+{
+    int idx = get_global_id(0);
+    int total = ne00 * ne01 * ne02 * ne03;
+    if (idx >= total) return;
+
+    int i0  = idx % ne00;
+    int t1  = idx / ne00;
+    int i01 = t1 % ne01;
+    int t2  = t1 / ne01;
+    int i02 = t2 % ne02;
+    int i03 = t2 / ne02;
+
+    int i10 = i01;
+    int i11 = i02 % ne11;
+    int i12 = i03 % ne12;
+
+    __global const uchar * idx_addr = src1_base + src1_off + (ulong)i10*nb10 + (ulong)i11*nb11 + (ulong)i12*nb12;
+    long dst_row = idx_is_i64 ? *(__global const long *)idx_addr : (long)(*(__global const int *)idx_addr);
+
+    float v = *(__global const float *)(src0_base + src0_off + (ulong)i0*nb00 + (ulong)i01*nb01 + (ulong)i02*nb02 + (ulong)i03*nb03);
+    __global uchar * dst_addr = dst_base + dst_off + (ulong)i0*nb0 + (ulong)dst_row*nb1 + (ulong)i02*nb2 + (ulong)i03*nb3;
+    
+    if (dst_is_f16) {
+        *(__global ushort *)dst_addr = f32_to_f16(v);
+    } else {
+        *(__global float *)dst_addr = v;
+    }
+
+}
+
+
+__kernel void op_get_rows_q8_0_f32(
+    __global const uchar * src0_base, ulong src0_off,
+    __global const uchar * src1_base, ulong src1_off,
+    __global       uchar * dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne02,
+    ulong nb01, ulong nb02, ulong nb03,
+    int ne10, int ne11, int ne12,
+    ulong nb10, ulong nb11, ulong nb12,
+    ulong nb1,  ulong nb2,  ulong nb3)
+{
+    int i0  = get_global_id(0);
+    int row = get_global_id(1);
+    if (i0 >= ne00) return;
+
+    int i10 = row % ne10;
+    int t1  = row / ne10;
+    int i11 = t1 % ne11;
+    int i12 = t1 / ne11;
+    if (i12 >= ne12) return;
+
+    int src_row = *(__global const int *)(src1_base + src1_off + (ulong)i10*nb10 + (ulong)i11*nb11 + (ulong)i12*nb12);
+    __global const uchar * row_ptr = src0_base + src0_off + (ulong)src_row*nb01 + (ulong)i11*nb02 + (ulong)i12*nb03;
+
+    int blk_idx = i0 >> 5;
+    int in_blk  = i0 & 31;
+    __global const uchar * blk = row_ptr + (ulong)blk_idx * 34ul;
+    float d = f16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
+    char q  = ((__global const char *)(blk + 2))[in_blk];
+
+    __global float * dst_ptr = (__global float *)(dst_base + dst_off + (ulong)i10*nb1 + (ulong)i11*nb2 + (ulong)i12*nb3);
+    dst_ptr[i0] = d * (float)q;
+}
+
 
 )CLC";

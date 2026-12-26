@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 #include <string>
+#include <chrono>
 
 #define CL_CHECK(err)                                                                     \
     do {                                                                                  \
@@ -42,6 +43,15 @@ struct ggml_opencl_legacy_state {
 	cl_kernel        k_rms_norm  = nullptr;
 	cl_kernel        k_rope      = nullptr;
 	cl_kernel        k_soft_max  = nullptr;
+	cl_kernel		 k_cpy 		 = nullptr;
+	cl_kernel		 k_set_rows	 = nullptr;
+	cl_kernel		 k_get_rows_q8_0 = nullptr;
+    cl_kernel        k_f16_gemv  = nullptr;
+    cl_kernel        k_f16_gemm  = nullptr;
+	//cl_kernel        k_q4_0_gemv_b4 = nullptr;
+	cl_kernel		 k_glu = nullptr;
+	cl_kernel		k_q8_0_gemv = nullptr;
+	cl_kernel		k_get_rows_f32 = nullptr;
 	
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
@@ -111,9 +121,51 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_rms_norm  = clCreateKernel(state.program, "op_rms_norm_f32",       &err); CL_CHECK(err);
 			state.k_rope      = clCreateKernel(state.program, "op_rope_f32",           &err); CL_CHECK(err);
 			state.k_soft_max  = clCreateKernel(state.program, "op_soft_max_f32",       &err); CL_CHECK(err);
+            state.k_cpy       = clCreateKernel(state.program, "op_cpy_f32",            &err); CL_CHECK(err);
+            state.k_set_rows  = clCreateKernel(state.program, "op_set_rows_f32",       &err); CL_CHECK(err);
+            state.k_get_rows_q8_0 = clCreateKernel(state.program, "op_get_rows_q8_0_f32", &err); CL_CHECK(err);
+			state.k_f16_gemv  = clCreateKernel(state.program, "mul_mat_f16_f32_gemv",  &err); CL_CHECK(err);
+			state.k_f16_gemm  = clCreateKernel(state.program, "mul_mat_f16_f32_gemm",  &err); CL_CHECK(err);
+            //state.k_q4_0_gemv_b4 = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_batch4", &err); CL_CHECK(err);
+			state.k_glu = clCreateKernel(state.program, "op_glu_f32", &err); CL_CHECK(err);
+			state.k_q8_0_gemv    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv", &err); CL_CHECK(err);
+			state.k_get_rows_f32 = clCreateKernel(state.program, "op_get_rows_f32_f32",   &err); CL_CHECK(err);
+
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
                           state.device_name.c_str(), state.vram_total / (1024 * 1024));
+
+			size_t img_w = 0, img_h = 0;
+            clGetDeviceInfo(state.device, CL_DEVICE_IMAGE2D_MAX_WIDTH,  sizeof(img_w), &img_w, nullptr);
+            clGetDeviceInfo(state.device, CL_DEVICE_IMAGE2D_MAX_HEIGHT, sizeof(img_h), &img_h, nullptr);
+            char exts[2048] = {0};
+            clGetDeviceInfo(state.device, CL_DEVICE_EXTENSIONS, sizeof(exts), exts, nullptr);
+            fprintf(stderr, "[ocl-diag] image2d max=%zux%zu | image2d_from_buffer=%s\n",
+                    img_w, img_h, std::strstr(exts, "cl_khr_image2d_from_buffer") ? "YES" : "NO");
+
+
+			//Measure bandwidth
+			{
+				const size_t copy_bytes = 32 * 1024 * 1024; // 32 MB
+				cl_mem b1 = clCreateBuffer(state.context, CL_MEM_READ_WRITE, copy_bytes, nullptr, &err);
+				cl_mem b2 = clCreateBuffer(state.context, CL_MEM_READ_WRITE, copy_bytes, nullptr, &err);
+				clEnqueueCopyBuffer(state.queue, b1, b2, 0, 0, copy_bytes, 0, nullptr, nullptr);
+				clFinish(state.queue);
+
+				auto t0 = std::chrono::high_resolution_clock::now();
+				for (int i = 0; i < 20; i++) {
+					clEnqueueCopyBuffer(state.queue, b1, b2, 0, 0, copy_bytes, 0, nullptr, nullptr);
+				}
+				clFinish(state.queue);
+				double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count() / 20.0;
+				// Read 32 MB + Write 32 MB = 64 MB total traffic per copy
+				double gbps = ((copy_bytes * 2.0) / (1024.0 * 1024.0 * 1024.0)) / (ms / 1000.0);
+				fprintf(stderr, "[ocl-diag] Raw VRAM copy bandwidth: %.2f GB/s\n", gbps);
+
+				clReleaseMemObject(b1);
+				clReleaseMemObject(b2);
+			}
+
             break;
         }
     }
@@ -258,6 +310,9 @@ static inline void get_tensor_cl_mem(const struct ggml_tensor * t, cl_mem & out_
     out_offset = (cl_ulong)((size_t)t->data - (size_t)ggml_backend_ocl_buffer_get_base(base_t->buffer));
 }
 
+
+
+
 static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -278,11 +333,77 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
     const int r2 = ne12 / ne02;
     const int r3 = ne13 / ne03;
 
-    const bool is_gemv = (ne11 == 1);
     const bool is_q4_0 = (src0->type == GGML_TYPE_Q4_0);
+    const bool is_q8_0 = (src0->type == GGML_TYPE_Q8_0);
+    const bool is_f16  = (src0->type == GGML_TYPE_F16);
 
-    cl_kernel kernel = is_q4_0 ? (is_gemv ? ocl.k_q4_0_gemv : ocl.k_q4_0_gemm)
-                               : (is_gemv ? ocl.k_f32_gemv  : ocl.k_f32_gemm);
+	 // 1. Q4_0 with small batch (1..4 columns): 1 thread per output row m (broadcast x, zero barriers)
+	 if (is_q4_0 && ne11 >= 1 && ne11 <= 4) {
+		 cl_kernel kernel = ocl.k_q4_0_gemv;
+		 size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+
+		 for (int c = 0; c < ne11; c++) {
+			 cl_ulong c_off1 = off1 + (cl_ulong)c * nb11;
+			 cl_ulong c_offd = offd + (cl_ulong)c * nb1;
+			 int arg = 0;
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &c_off1));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &c_offd));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne02));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+			 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+			 CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+		 }
+		 return;
+	 }
+
+
+    // 2. Q8_0 GEMV (ne11 == 1, e.g., LM head): 2 output rows per workgroup (64 lanes)
+    if (is_q8_0 && ne11 == 1) {
+        cl_kernel kernel = ocl.k_q8_0_gemv;
+        int arg = 0;
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+
+        size_t local[3]  = { 64, 1, 1 };
+        size_t global[3] = { (((size_t)ne01 + 1) / 2) * 64, (size_t)ne12, (size_t)ne13 };
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+        return;
+    }
+
+    // 3. Remaining F16 / F32 GEMV and Q4_0 / F16 / F32 GEMM paths
+    const bool is_gemv = (ne11 == 1);
+    cl_kernel kernel = is_q4_0 ? ocl.k_q4_0_gemm
+                     : is_f16  ? (is_gemv ? ocl.k_f16_gemv : ocl.k_f16_gemm)
+                               : (is_gemv ? ocl.k_f32_gemv : ocl.k_f32_gemm);
 
     int arg = 0;
     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem0));
@@ -327,15 +448,21 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-        //size_t m_padded  = (((size_t)ne01 + 63) / 64) * 64;
-        //size_t local[3]  = { 64, 1, 1 };
-        //size_t global[3] = { m_padded, (size_t)ne11, (size_t)(ne12 * ne13) };
-        //CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
-		
-		size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
-        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+        if (is_q4_0) {
+            size_t local[3]  = { 32, 1, 1 };
+            size_t global[3] = {
+                (((size_t)ne01 + 31) / 32) * 32,
+                (((size_t)ne11 + 3) / 4),
+                (size_t)(ne12 * ne13)
+            };
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+        } else {
+            size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+        }
     }
 }
+
 
 
 static void ggml_opencl_legacy_bin_op(ggml_opencl_legacy_state & ocl, cl_kernel kernel, struct ggml_tensor * dst) {
@@ -408,6 +535,62 @@ static void ggml_opencl_legacy_scale_or_gelu(ggml_opencl_legacy_state & ocl, str
     CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
 }
 
+
+static void ggml_opencl_legacy_glu(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
+    cl_ulong off0 = 0, off1 = 0, offd = 0;
+    get_tensor_cl_mem(src0, mem0, off0);
+    get_tensor_cl_mem(dst,  memd, offd);
+    if (src1) {
+        get_tensor_cl_mem(src1, mem1, off1);
+    } else {
+        mem1 = mem0;
+    }
+
+    int has_src1 = src1 ? 1 : 0;
+    int glu_op   = ((const int32_t *)dst->op_params)[0];
+    int swapped  = ((const int32_t *)dst->op_params)[1];
+
+    int ne0 = (int)dst->ne[0], ne1 = (int)dst->ne[1], ne2 = (int)dst->ne[2], ne3 = (int)dst->ne[3];
+    cl_ulong nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+    cl_ulong nb10 = src1 ? src1->nb[0] : 0, nb11 = src1 ? src1->nb[1] : 0;
+    cl_ulong nb12 = src1 ? src1->nb[2] : 0, nb13 = src1 ? src1->nb[3] : 0;
+    cl_ulong nb0  = dst->nb[0],  nb1  = dst->nb[1],  nb2  = dst->nb[2],  nb3  = dst->nb[3];
+
+    int arg = 0;
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_mem), &mem0));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_mem), &mem1));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &off1));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_mem), &memd));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &has_src1));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &swapped));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &glu_op));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &ne0));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &ne1));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &ne2));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(int), &ne3));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb00));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb10));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb12));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb13));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb0));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb1));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb2));
+    CL_CHECK(clSetKernelArg(ocl.k_glu, arg++, sizeof(cl_ulong), &nb3));
+
+    size_t total = (size_t)ggml_nelements(dst);
+    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_glu, 1, nullptr, &total, nullptr, 0, nullptr, nullptr));
+}
+
+
 static void ggml_opencl_legacy_rms_norm(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     cl_mem mem0 = nullptr, memd = nullptr;
@@ -436,8 +619,10 @@ static void ggml_opencl_legacy_rms_norm(ggml_opencl_legacy_state & ocl, struct g
     CL_CHECK(clSetKernelArg(ocl.k_rms_norm, arg++, sizeof(cl_ulong), &nb3));
     CL_CHECK(clSetKernelArg(ocl.k_rms_norm, arg++, sizeof(float), &eps));
 
-    size_t nrows = (size_t)ggml_nrows(dst);
-    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_rms_norm, 1, nullptr, &nrows, nullptr, 0, nullptr, nullptr));
+    size_t local[3]  = { 64, 1, 1 };
+    size_t global[3] = { (size_t)dst->ne[1] * 64, (size_t)dst->ne[2], (size_t)dst->ne[3] };
+    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_rms_norm, 3, nullptr, global, local, 0, nullptr, nullptr));
+
 }
 
 static void ggml_opencl_legacy_rope(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
@@ -450,6 +635,7 @@ static void ggml_opencl_legacy_rope(ggml_opencl_legacy_state & ocl, struct ggml_
     get_tensor_cl_mem(dst,  memd, offd);
 
     int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
+    int ne10 = (int)src1->ne[0]; // <-- ADD THIS
     cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
     cl_ulong nb1  = dst->nb[1],  nb2  = dst->nb[2],  nb3  = dst->nb[3];
 
@@ -470,6 +656,7 @@ static void ggml_opencl_legacy_rope(ggml_opencl_legacy_state & ocl, struct ggml_
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(int), &ne01));
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(int), &ne02));
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(int), &ne03));
+    CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(int), &ne10)); // <-- ADD THIS
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(cl_ulong), &nb01));
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(cl_ulong), &nb02));
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(cl_ulong), &nb03));
@@ -479,10 +666,12 @@ static void ggml_opencl_legacy_rope(ggml_opencl_legacy_state & ocl, struct ggml_
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(int), &n_dims));
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(int), &is_neox));
     CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(float), &freq_base));
-CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(float), &freq_scale));
-size_t global[2] = { (size_t)(n_dims / 2), (size_t)ggml_nrows(dst) };
-CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_rope, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+    CL_CHECK(clSetKernelArg(ocl.k_rope, arg++, sizeof(float), &freq_scale));
+
+    size_t global[2] = { (size_t)(n_dims / 2), (size_t)ggml_nrows(dst) };
+    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_rope, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
 }
+
 
 static void ggml_opencl_legacy_soft_max(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
 const struct ggml_tensor * src0 = dst->src[0];
@@ -538,17 +727,185 @@ CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_soft_max, 1, nullptr, &nrows, n
 }
 
 
+static void ggml_opencl_legacy_cpy(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    cl_mem mem0 = nullptr, memd = nullptr;
+    cl_ulong off0 = 0, offd = 0;
+    get_tensor_cl_mem(src0, mem0, off0);
+    get_tensor_cl_mem(dst,  memd, offd);
+
+    int src_is_f16 = (src0->type == GGML_TYPE_F16) ? 1 : 0;
+    int dst_is_f16 = (dst->type  == GGML_TYPE_F16) ? 1 : 0;
+
+    // Use src0->ne for coordinate decomposition (GGML_OP_CONT/DUP keeps element order identical)
+    int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
+    cl_ulong nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+
+    // If dst was reshaped during CONT/DUP, map dst strides to match src0's 4D dims
+    cl_ulong nb0 = dst->nb[0], nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
+    if (dst->ne[0] != src0->ne[0] || dst->ne[1] != src0->ne[1] || dst->ne[2] != src0->ne[2] || dst->ne[3] != src0->ne[3]) {
+        // dst is contiguous after CONT/DUP, so linear element index == dst offset in elements
+        size_t elem_sz = ggml_type_size(dst->type);
+        nb0 = elem_sz;
+        nb1 = nb0 * (cl_ulong)ne00;
+        nb2 = nb1 * (cl_ulong)ne01;
+        nb3 = nb2 * (cl_ulong)ne02;
+    }
+
+    int arg = 0;
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_mem), &mem0));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_mem), &memd));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(int), &src_is_f16));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(int), &dst_is_f16));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(int), &ne00));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(int), &ne01));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(int), &ne02));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(int), &ne03));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb00));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb0));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb1));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb2));
+    CL_CHECK(clSetKernelArg(ocl.k_cpy, arg++, sizeof(cl_ulong), &nb3));
+
+    size_t total = (size_t)ggml_nelements(dst);
+    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_cpy, 1, nullptr, &total, nullptr, 0, nullptr, nullptr));
+}
+
+
+
+static void ggml_opencl_legacy_set_rows(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
+    cl_ulong off0 = 0, off1 = 0, offd = 0;
+    get_tensor_cl_mem(src0, mem0, off0);
+    get_tensor_cl_mem(src1, mem1, off1);
+    get_tensor_cl_mem(dst,  memd, offd);
+
+    int idx_is_i64 = (src1->type == GGML_TYPE_I64) ? 1 : 0;
+	int dst_is_f16 = (dst->type  == GGML_TYPE_F16) ? 1 : 0;
+
+    int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
+    cl_ulong nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+    int ne10 = (int)src1->ne[0], ne11 = (int)src1->ne[1], ne12 = (int)src1->ne[2];
+    cl_ulong nb10 = src1->nb[0], nb11 = src1->nb[1], nb12 = src1->nb[2];
+    cl_ulong nb0  = dst->nb[0],  nb1  = dst->nb[1],  nb2  = dst->nb[2],  nb3  = dst->nb[3];
+
+    int arg = 0;
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_mem), &mem0));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_mem), &mem1));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &off1));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_mem), &memd));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &idx_is_i64));
+	CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &dst_is_f16));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne00));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne01));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne02));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne03));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb00));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne10));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne11));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(int), &ne12));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb10));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb12));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb0));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb1));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb2));
+    CL_CHECK(clSetKernelArg(ocl.k_set_rows, arg++, sizeof(cl_ulong), &nb3));
+
+    size_t total = (size_t)ggml_nelements(src0);
+    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_set_rows, 1, nullptr, &total, nullptr, 0, nullptr, nullptr));
+}
+
+
+
+static void ggml_opencl_legacy_get_rows(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
+    cl_ulong off0 = 0, off1 = 0, offd = 0;
+    get_tensor_cl_mem(src0, mem0, off0);
+    get_tensor_cl_mem(src1, mem1, off1);
+    get_tensor_cl_mem(dst,  memd, offd);
+
+    cl_kernel kernel = (src0->type == GGML_TYPE_F32) ? ocl.k_get_rows_f32 : ocl.k_get_rows_q8_0;
+
+    int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2];
+    cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+    int ne10 = (int)src1->ne[0], ne11 = (int)src1->ne[1], ne12 = (int)src1->ne[2];
+    cl_ulong nb10 = src1->nb[0], nb11 = src1->nb[1], nb12 = src1->nb[2];
+    cl_ulong nb1  = dst->nb[1],  nb2  = dst->nb[2],  nb3  = dst->nb[3];
+
+    int arg = 0;
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &mem0));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off0));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &mem1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &memd));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne00));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne01));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne02));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb03));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne10));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne11));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne12));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb10));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+
+    size_t global[2] = { (size_t)ne00, (size_t)(ne10 * ne11 * ne12) };
+    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+}
+
+
 
 
 static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_UNUSED(backend);
     auto & ocl = get_ocl_state();
 
+	static int graph_calls = 0;
+    graph_calls++;
+
+    //bool profile_this = (graph_calls >= 10 && graph_calls <= 60);
+	//bool profile_this = (graph_calls >= 10 && graph_calls <= 20);
+	bool profile_this = false;
+
+    static double op_ms[GGML_OP_COUNT] = { 0 };
+    static int    op_cnt[GGML_OP_COUNT] = { 0 };
+
+	if (graph_calls <= 3) {
+        fprintf(stderr, "[ocl-diag] graph_call=%d n_nodes=%d starting...\n", graph_calls, cgraph->n_nodes);
+    }
+
+	int submitted = 0;
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
+
         struct ggml_tensor * node = cgraph->nodes[i];
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+
+		if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node)) {
             continue;
         }
+
+       auto t0 = std::chrono::high_resolution_clock::now();
 
         switch (node->op) {
 
@@ -577,6 +934,23 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
 				ggml_opencl_legacy_soft_max(ocl, node);
 				break;
 
+            case GGML_OP_CONT:
+            case GGML_OP_DUP:
+                ggml_opencl_legacy_cpy(ocl, node);
+                break;
+
+			case GGML_OP_SET_ROWS:
+                ggml_opencl_legacy_set_rows(ocl, node);
+                break;
+
+            case GGML_OP_GET_ROWS:
+                ggml_opencl_legacy_get_rows(ocl, node);
+                break;
+
+			case GGML_OP_GLU:
+				ggml_opencl_legacy_glu(ocl, node);
+				break;
+
             case GGML_OP_NONE:
             case GGML_OP_RESHAPE:
             case GGML_OP_VIEW:
@@ -587,11 +961,49 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
             default:
                 GGML_ABORT("%s: unsupported op %s\n", __func__, ggml_op_desc(node));
         }
+
+		if (++submitted % 8 == 0) {
+            clFlush(ocl.queue);
+        }
+
+		if (profile_this && node->op != GGML_OP_NONE && node->op != GGML_OP_RESHAPE &&
+            node->op != GGML_OP_VIEW && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+            clFinish(ocl.queue);
+            auto t1 = std::chrono::high_resolution_clock::now();
+            op_ms[node->op] += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            op_cnt[node->op]++;
+
+			if (profile_this && node->op == GGML_OP_MUL_MAT) {
+
+				double dt = std::chrono::duration<double, std::milli>(t1 - t0).count();
+				if (dt > 5.0) {
+					fprintf(stderr, "[ocl-diag] slow MUL_MAT: %7.2f ms | src0=%s [%lld,%lld,%lld] src1=[%lld,%lld,%lld]\n",
+							dt, ggml_type_name(node->src[0]->type),
+							(long long)node->src[0]->ne[0], (long long)node->src[0]->ne[1], (long long)node->src[0]->ne[2],
+							(long long)node->src[1]->ne[0], (long long)node->src[1]->ne[1], (long long)node->src[1]->ne[2]);
+				}
+			}
+        }
+    }
+
+	if (graph_calls == 60) {
+        fprintf(stderr, "\n[ocl-diag] === 50-subgraph GPU Op Timing Breakdown ===\n");
+        for (int op = 0; op < GGML_OP_COUNT; op++) {
+            if (op_cnt[op] > 0) {
+                fprintf(stderr, "[ocl-diag] %-14s : %8.2f ms total (%4d calls, %6.3f ms/call)\n",
+                        ggml_op_name((enum ggml_op)op), op_ms[op], op_cnt[op], op_ms[op] / op_cnt[op]);
+            }
+        }
     }
 
     if (ocl.queue) {
         clFinish(ocl.queue);
     }
+
+	if (graph_calls <= 3) {
+        fprintf(stderr, "[ocl-diag] graph_call=%d n_nodes=%d completed!\n", graph_calls, cgraph->n_nodes);
+    }
+
     return GGML_STATUS_SUCCESS;
 }
 
@@ -640,13 +1052,25 @@ static const char * ggml_backend_ocl_device_get_description(ggml_backend_dev_t d
 GGML_UNUSED(dev);
 return get_ocl_state().device_name.c_str();
 }
+
+
 static void ggml_backend_ocl_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-GGML_UNUSED(dev);
-size_t vram = get_ocl_state().vram_total;
-size_t safe_free = vram > (200 * 1024 * 1024) ? (vram - 200 * 1024 * 1024) : 0;
-*free  = safe_free;
-*total = vram;
+    GGML_UNUSED(dev);
+    size_t vram = get_ocl_state().vram_total;
+    size_t reserve = 256 * 1024 * 1024;
+    size_t safe_free = vram > reserve ? (vram - reserve) : 0;
+    static bool printed = false;
+    if (!printed) {
+        fprintf(stderr, "[ocl-diag] GPU='%s' total_vram=%zu MB, reporting free=%zu MB\n",
+                get_ocl_state().device_name.c_str(), vram / (1024 * 1024), safe_free / (1024 * 1024));
+        printed = true;
+    }
+    *free  = safe_free;
+    *total = vram;
 }
+
+
+
 static enum ggml_backend_dev_type ggml_backend_ocl_device_get_type(ggml_backend_dev_t dev) {
 GGML_UNUSED(dev);
 return GGML_BACKEND_DEVICE_TYPE_GPU;
@@ -674,59 +1098,155 @@ static ggml_backend_buffer_type_t ggml_backend_ocl_device_get_buffer_type(ggml_b
 GGML_UNUSED(dev);
 return ggml_backend_opencl_legacy_buffer_type();
 }
+
+
+
+
 static bool ggml_backend_ocl_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-GGML_UNUSED(dev);
-const struct ggml_tensor * src0 = op->src[0];
-const struct ggml_tensor * src1 = op->src[1];
-switch (op->op) {
-case GGML_OP_NONE:
-case GGML_OP_RESHAPE:
-case GGML_OP_VIEW:
-case GGML_OP_PERMUTE:
-case GGML_OP_TRANSPOSE:
-return true;
+    GGML_UNUSED(dev);
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+
+    auto log_reject = [&](const char * reason) {
+        static uint64_t seen_mask[2] = { 0, 0 };
+        int idx = op->op / 64;
+        int bit = op->op % 64;
+        if (idx < 2 && !(seen_mask[idx] & (1ULL << bit))) {
+            seen_mask[idx] |= (1ULL << bit);
+            fprintf(stderr, "[ocl-diag] rejected op (%d) %s [%s]: dst=%s src0=%s src1=%s src2=%s\n",
+                    (int)op->op, ggml_op_name(op->op), reason,
+                    ggml_type_name(op->type),
+                    src0 ? ggml_type_name(src0->type) : "none",
+                    src1 ? ggml_type_name(src1->type) : "none",
+                    op->src[2] ? ggml_type_name(op->src[2]->type) : "none");
+        }
+        return false;
+    };
+
+    switch (op->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
+            if ((op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16)) {
+                return true;
+            }
+            return log_reject("type");
+
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+            if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
+                return true;
+            }
+            return log_reject("type");
+
+        case GGML_OP_SCALE:
+            if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+                return true;
+            }
+            return log_reject("contig/type");
+
+        case GGML_OP_SET_ROWS:
+            if ((op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                src0->type == GGML_TYPE_F32 &&
+                (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32)) {
+                return true;
+            }
+            return log_reject("type");
+
+        case GGML_OP_GET_ROWS:
+            if (op->type == GGML_TYPE_F32 &&
+                (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32) &&
+                src1->type == GGML_TYPE_I32) {
+                return true;
+            }
+            return log_reject("type");
 
 
-case GGML_OP_ADD:
-case GGML_OP_MUL:
-return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
-case GGML_OP_SCALE:
-return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(op);
-case GGML_OP_UNARY:
-return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
-ggml_get_unary_op(op) == GGML_UNARY_OP_GELU &&
-ggml_is_contiguous(src0) && ggml_is_contiguous(op);
-case GGML_OP_RMS_NORM:
-return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
-src0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
-case GGML_OP_ROPE:
-return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 &&
-op->src[2] == nullptr && src0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
-ggml_get_op_params_f32(op, 7) == 0.0f && ((const int32_t *)op->op_params)[15] == 0;
-case GGML_OP_SOFT_MAX:
-return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
-op->src[2] == nullptr && ggml_get_op_params_f32(op, 1) == 0.0f &&
-(!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32) &&
-src0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
-case GGML_OP_MUL_MAT:
-if (op->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
-return false;
+
+        case GGML_OP_UNARY:
+            if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+                auto uop = ggml_get_unary_op(op);
+                if (uop == GGML_UNARY_OP_GELU || uop == GGML_UNARY_OP_GELU_ERF) {
+                    return true;
+                }
+            }
+            return log_reject("unary");
+
+        case GGML_OP_RMS_NORM:
+            if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
+                src0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float)) {
+                return true;
+            }
+            return log_reject("stride/type");
+
+        case GGML_OP_ROPE:
+            if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 &&
+                op->src[2] == nullptr && src0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+                ggml_get_op_params_f32(op, 7) == 0.0f && ((const int32_t *)op->op_params)[15] == 0) {
+                return true;
+            }
+            return log_reject("rope_params");
+
+        case GGML_OP_SOFT_MAX:
+            if (op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
+                op->src[2] == nullptr && ggml_get_op_params_f32(op, 1) == 0.0f &&
+                (!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32) &&
+                src0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float)) {
+                return true;
+            }
+            return log_reject("softmax_params");
+
+        case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+                return log_reject("mul_mat_type");
+            }
+            if (src0->nb[0] != ggml_type_size(src0->type) || !ggml_is_contiguous(src1)) {
+                return log_reject("mul_mat_stride");
+            }
+            if (src0->type == GGML_TYPE_Q4_0 ||
+                src0->type == GGML_TYPE_F32  ||
+                src0->type == GGML_TYPE_F16
+            ) {
+                return true;
+            }
+            return log_reject("mul_mat_src0");
+
+
+        case GGML_OP_GLU:
+            if (op->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_F32) {
+                return log_reject("glu_type");
+            }
+            if (src1) {
+                if (src1->type == GGML_TYPE_F32 && src0->ne[0] == op->ne[0] && src1->ne[0] == op->ne[0]) {
+                    return true;
+                }
+                return log_reject("glu_src1");
+            }
+            if (src0->ne[0] == 2 * op->ne[0]) {
+                return true;
+            }
+            return log_reject("glu_shape");
+
+        default:
+            return log_reject("unhandled_op");
+    }
 }
-if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
-return false;
-}
-return src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_F32;
 
 
 
-default:
-return false;
-}
-}
 static bool ggml_backend_ocl_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-GGML_UNUSED(dev);
-return buft == ggml_backend_opencl_legacy_buffer_type();
+	GGML_UNUSED(dev);
+	return buft == ggml_backend_opencl_legacy_buffer_type();
 }
+
 static const struct ggml_backend_device_i ggml_backend_ocl_device_i = {
 /* .get_name             = */ ggml_backend_ocl_device_get_name,
 /* .get_description      = */ ggml_backend_ocl_device_get_description,
