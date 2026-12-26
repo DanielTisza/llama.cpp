@@ -313,6 +313,7 @@ static inline void get_tensor_cl_mem(const struct ggml_tensor * t, cl_mem & out_
 
 
 
+
 static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -443,17 +444,8 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-        if (is_q4_0) {
-            size_t global[3] = {
-                (size_t)ne01,
-                (((size_t)ne11 + 3) / 4),
-                (size_t)(ne12 * ne13)
-            };
-            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
-        } else {
-            size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
-            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
-        }
+        size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
     }
 }
 

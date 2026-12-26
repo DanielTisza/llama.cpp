@@ -45,7 +45,6 @@ inline float f16_to_f32(ushort h) {
 
 
 
-
 __kernel void mul_mat_q4_0_f32_gemm(
     __global const uchar * restrict src0_base, ulong src0_off,
     __global const uchar * restrict src1_base, ulong src1_off,
@@ -56,76 +55,62 @@ __kernel void mul_mat_q4_0_f32_gemm(
     ulong nb1,  ulong nb2,  ulong nb3,
     int r2, int r3)
 {
-    int m  = get_global_id(0);
-    int n0 = get_global_id(1) * 4;
-    int z  = get_global_id(2);
+    int m = get_global_id(0);
+    int n = get_global_id(1);
+    int z = get_global_id(2);
 
-    if (m >= ne01 || n0 >= ne11) return;
+    if (m >= ne01 || n >= ne11) return;
 
     int i12 = z % ne12;
     int i13 = z / ne12;
     int i02 = i12 / r2;
     int i03 = i13 / r3;
 
-    int valid_cols = min(4, ne11 - n0);
-
-    __global const uchar * restrict row_ptr  = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
-    __global const uchar * restrict col_base = src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13;
-
-    __global const float * restrict xp0 = (__global const float * restrict)(col_base + (ulong)(n0 + 0) * nb11);
-    __global const float * restrict xp1 = (valid_cols > 1) ? (__global const float * restrict)(col_base + (ulong)(n0 + 1) * nb11) : xp0;
-    __global const float * restrict xp2 = (valid_cols > 2) ? (__global const float * restrict)(col_base + (ulong)(n0 + 2) * nb11) : xp0;
-    __global const float * restrict xp3 = (valid_cols > 3) ? (__global const float * restrict)(col_base + (ulong)(n0 + 3) * nb11) : xp0;
+    __global const uchar * restrict row_ptr = src0_base + src0_off + (ulong)m * nb01 + (ulong)i02 * nb02 + (ulong)i03 * nb03;
+    __global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
     int num_blocks = ne00 >> 5;
-    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    float sum = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
         __global const uchar * restrict blk = row_ptr + (ulong)b * 18ul;
         float d = vload_half(0, (__global const half *)blk);
+        __global const float * restrict xb = x_ptr + (b << 5);
 
         uchar16 q = vload16(0, blk + 2);
         uchar16 q_lo = q & (uchar16)(0x0Fu);
         uchar16 q_hi = q >> 4;
 
-        float4 w0 = convert_float4(q_lo.s0123) - (float4)(8.0f);
-        float4 w1 = convert_float4(q_lo.s4567) - (float4)(8.0f);
-        float4 w2 = convert_float4(q_lo.s89ab) - (float4)(8.0f);
-        float4 w3 = convert_float4(q_lo.scdef) - (float4)(8.0f);
-        float4 w4 = convert_float4(q_hi.s0123) - (float4)(8.0f);
-        float4 w5 = convert_float4(q_hi.s4567) - (float4)(8.0f);
-        float4 w6 = convert_float4(q_hi.s89ab) - (float4)(8.0f);
-        float4 w7 = convert_float4(q_hi.scdef) - (float4)(8.0f);
+        float4 x0 = vload4(0, xb);
+        float4 x1 = vload4(1, xb);
+        float4 x2 = vload4(2, xb);
+        float4 x3 = vload4(3, xb);
+        float4 x4 = vload4(4, xb);
+        float4 x5 = vload4(5, xb);
+        float4 x6 = vload4(6, xb);
+        float4 x7 = vload4(7, xb);
 
-        int off = b << 5;
+        float4 sx = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
 
-        #define DOT_COL(xp, s_var) do { \
-            __global const float * restrict xb = (xp) + off; \
-            float4 acc = (float4)(0.0f); \
-            acc = fma(w0, vload4(0, xb), acc); \
-            acc = fma(w1, vload4(1, xb), acc); \
-            acc = fma(w2, vload4(2, xb), acc); \
-            acc = fma(w3, vload4(3, xb), acc); \
-            acc = fma(w4, vload4(4, xb), acc); \
-            acc = fma(w5, vload4(5, xb), acc); \
-            acc = fma(w6, vload4(6, xb), acc); \
-            acc = fma(w7, vload4(7, xb), acc); \
-            s_var = fma(d, (acc.x + acc.y) + (acc.z + acc.w), s_var); \
-        } while (0)
+        float4 acc = (float4)(0.0f);
+        acc = fma(convert_float4(q_lo.s0123), x0, acc);
+        acc = fma(convert_float4(q_lo.s4567), x1, acc);
+        acc = fma(convert_float4(q_lo.s89ab), x2, acc);
+        acc = fma(convert_float4(q_lo.scdef), x3, acc);
+        acc = fma(convert_float4(q_hi.s0123), x4, acc);
+        acc = fma(convert_float4(q_hi.s4567), x5, acc);
+        acc = fma(convert_float4(q_hi.s89ab), x6, acc);
+        acc = fma(convert_float4(q_hi.scdef), x7, acc);
 
-        DOT_COL(xp0, sum0);
-        if (valid_cols > 1) DOT_COL(xp1, sum1);
-        if (valid_cols > 2) DOT_COL(xp2, sum2);
-        if (valid_cols > 3) DOT_COL(xp3, sum3);
-        #undef DOT_COL
+        float dot_qx = (acc.x + acc.y) + (acc.z + acc.w);
+        sum = fma(d, dot_qx - 8.0f * sum_x, sum);
     }
 
-    __global uchar * d_base = dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3;
-    ((__global float *)(d_base + (ulong)(n0 + 0) * nb1))[m] = sum0;
-    if (valid_cols > 1) ((__global float *)(d_base + (ulong)(n0 + 1) * nb1))[m] = sum1;
-    if (valid_cols > 2) ((__global float *)(d_base + (ulong)(n0 + 2) * nb1))[m] = sum2;
-    if (valid_cols > 3) ((__global float *)(d_base + (ulong)(n0 + 3) * nb1))[m] = sum3;
+    __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+    dst_ptr[m] = sum;
 }
+
 
 
 
