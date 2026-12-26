@@ -133,9 +133,8 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_glu = clCreateKernel(state.program, "op_glu_f32", &err); CL_CHECK(err);
 			state.k_q8_0_gemv    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv", &err); CL_CHECK(err);
 			state.k_get_rows_f32 = clCreateKernel(state.program, "op_get_rows_f32_f32",   &err); CL_CHECK(err);
-			state.k_q4_0_gemv_coal = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_coalesced", &err); CL_CHECK(err);
 			state.k_q4_0_gemm_coal = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_coalesced", &err); CL_CHECK(err);
-
+			state.k_q4_0_gemv_coal = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_coalesced", &err); CL_CHECK(err);
 
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
@@ -462,8 +461,10 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-			size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+
+            size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
             CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
 
             return;
         } else {
