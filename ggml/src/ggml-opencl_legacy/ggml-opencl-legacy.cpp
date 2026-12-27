@@ -1860,13 +1860,17 @@ static bool ggml_backend_ocl_device_supports_op(ggml_backend_dev_t dev, const st
             if (src0->nb[0] != ggml_type_size(src0->type) || !ggml_is_contiguous(src1)) {
                 return log_reject("mul_mat_stride");
             }
+
             if (src0->type == GGML_TYPE_Q4_0 ||
-				src0->type == GGML_TYPE_Q8_0 ||
                 src0->type == GGML_TYPE_F32  ||
                 src0->type == GGML_TYPE_F16
             ) {
                 return true;
             }
+            if (src0->type == GGML_TYPE_Q8_0 && src0->ne[1] <= 16384) {
+                return true;
+            }
+
             return log_reject("mul_mat_src0");
 
 
