@@ -537,8 +537,11 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-                size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+
+				size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
                 CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
+
                 return;
             } else {
                 cl_kernel kernel = ocl.k_q4_0_gemm_tex;
