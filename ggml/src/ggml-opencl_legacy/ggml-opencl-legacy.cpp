@@ -59,7 +59,7 @@ struct ggml_opencl_legacy_state {
 	cl_kernel 		k_q4_0_gemv_tex  = nullptr;
 	cl_kernel 		k_q4_0_gemm_tex  = nullptr;
 	cl_kernel 		k_q4_0_gemv_tex_dual = nullptr;
-
+	cl_kernel 		k_q4_0_gemv_tex_triple = nullptr;
 	
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
@@ -143,7 +143,7 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q4_0_gemv_tex  = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex",       &err); CL_CHECK(err);
 			state.k_q4_0_gemm_tex  = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex",       &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_dual = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_dual", &err); CL_CHECK(err);
-
+			state.k_q4_0_gemv_tex_triple = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_triple", &err); CL_CHECK(err);
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
                           state.device_name.c_str(), state.vram_total / (1024 * 1024));
@@ -1161,59 +1161,140 @@ static void ggml_opencl_legacy_get_rows(ggml_opencl_legacy_state & ocl, struct g
 }
 
 
-static bool try_fuse_dual_q4_0_gemv_tex(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst0, struct ggml_tensor * dst1) {
-    if (dst0->op != GGML_OP_MUL_MAT || dst1->op != GGML_OP_MUL_MAT) return false;
-    if ((dst1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(dst1)) return false;
+
+static bool try_fuse_multi_q4_0_gemv_tex(
+        ggml_opencl_legacy_state & ocl,
+        struct ggml_cgraph * cgraph,
+        int start_idx,
+        std::vector<uint8_t> & skipped) {
+    struct ggml_tensor * dst0 = cgraph->nodes[start_idx];
+    if (dst0->op != GGML_OP_MUL_MAT) return false;
 
     const struct ggml_tensor * w0 = dst0->src[0];
-    const struct ggml_tensor * w1 = dst1->src[0];
     const struct ggml_tensor * x0 = dst0->src[1];
-    const struct ggml_tensor * x1 = dst1->src[1];
-
-    if (x0 != x1) return false;
     if (x0->ne[1] != 1 || x0->ne[2] != 1 || x0->ne[3] != 1) return false;
-    if (w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1] || w0->ne[2] != 1 || w1->ne[2] != 1) return false;
-    if (w0->view_src != nullptr || w1->view_src != nullptr) return false;
-    if (w0->buffer == nullptr || w1->buffer == nullptr) return false;
-    if (!is_repackable_q4_0(w0) || !is_repackable_q4_0(w1)) return false;
+    if (w0->ne[2] != 1 || w0->view_src != nullptr || w0->buffer == nullptr || !is_repackable_q4_0(w0)) return false;
 
-    cl_mem mem_w0 = nullptr, mem_w1 = nullptr, mem_x = nullptr, mem_d0 = nullptr, mem_d1 = nullptr;
-    cl_ulong off_w0 = 0, off_w1 = 0, off_x = 0, off_d0 = 0, off_d1 = 0;
-    get_tensor_cl_mem(w0,   mem_w0, off_w0);
-    get_tensor_cl_mem(w1,   mem_w1, off_w1);
+    // Scan up to 16 nodes ahead for independent MUL_MAT ops sharing the exact same input x0
+    int found_idx[2] = { -1, -1 };
+    int found_cnt = 0;
+
+    for (int j = start_idx + 1; j < cgraph->n_nodes && j <= start_idx + 16; j++) {
+        struct ggml_tensor * cand = cgraph->nodes[j];
+        if ((cand->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(cand)) continue;
+
+        // Stop scanning if any intermediate op writes to x0's memory range
+        if (cand->buffer == x0->buffer && cand->data == x0->data) break;
+
+        if (cand->op == GGML_OP_MUL_MAT && !skipped[j] && cand->src[1] == x0) {
+            const struct ggml_tensor * w = cand->src[0];
+            if (w->ne[0] == w0->ne[0] && w->ne[2] == 1 &&
+                w->view_src == nullptr && w->buffer != nullptr && is_repackable_q4_0(w)) {
+                found_idx[found_cnt++] = j;
+                if (found_cnt == 2) break;
+            }
+        }
+    }
+
+    if (found_cnt == 0) return false;
+
+    auto lookup_tex = [&](const struct ggml_tensor * w, cl_mem & s_out, cl_mem & q_out) -> bool {
+        cl_mem mem_w = nullptr;
+        cl_ulong off_w = 0;
+        get_tensor_cl_mem(w, mem_w, off_w);
+        auto * ctx = (ggml_backend_ocl_buffer_context *)w->buffer->context;
+        auto it = ctx->tex_map.find((size_t)off_w);
+        if (it == ctx->tex_map.end() || !it->second.scales_img || !it->second.quants_img) return false;
+        s_out = it->second.scales_img;
+        q_out = it->second.quants_img;
+        return true;
+    };
+
+    cl_mem s0 = nullptr, q0 = nullptr, s1 = nullptr, q1 = nullptr;
+    if (!lookup_tex(w0, s0, q0)) return false;
+    struct ggml_tensor * dst1 = cgraph->nodes[found_idx[0]];
+    if (!lookup_tex(dst1->src[0], s1, q1)) return false;
+
+    cl_mem mem_x = nullptr, mem_d0 = nullptr, mem_d1 = nullptr;
+    cl_ulong off_x = 0, off_d0 = 0, off_d1 = 0;
     get_tensor_cl_mem(x0,   mem_x,  off_x);
     get_tensor_cl_mem(dst0, mem_d0, off_d0);
     get_tensor_cl_mem(dst1, mem_d1, off_d1);
 
-    auto * ctx0 = (ggml_backend_ocl_buffer_context *)w0->buffer->context;
-    auto * ctx1 = (ggml_backend_ocl_buffer_context *)w1->buffer->context;
-    auto it0 = ctx0->tex_map.find((size_t)off_w0);
-    auto it1 = ctx1->tex_map.find((size_t)off_w1);
-    if (it0 == ctx0->tex_map.end() || it1 == ctx1->tex_map.end()) return false;
-    if (!it0->second.scales_img || !it0->second.quants_img || !it1->second.scales_img || !it1->second.quants_img) return false;
-
     int ne00 = (int)w0->ne[0];
-    int ne01 = (int)w0->ne[1];
 
-    cl_kernel kernel = ocl.k_q4_0_gemv_tex_dual;
-    int arg = 0;
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &it0->second.scales_img));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &it0->second.quants_img));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &it1->second.scales_img));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &it1->second.quants_img));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d1));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+    if (found_cnt == 2) {
+        struct ggml_tensor * dst2 = cgraph->nodes[found_idx[1]];
+        cl_mem s2 = nullptr, q2 = nullptr;
+        if (lookup_tex(dst2->src[0], s2, q2)) {
+            cl_mem mem_d2 = nullptr;
+            cl_ulong off_d2 = 0;
+            get_tensor_cl_mem(dst2, mem_d2, off_d2);
 
-    size_t global[2] = { (size_t)ne01, 2 };
-    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
-    return true;
+            int ne01_0 = (int)w0->ne[1];
+            int ne01_1 = (int)dst1->src[0]->ne[1];
+            int ne01_2 = (int)dst2->src[0]->ne[1];
+
+            cl_kernel kernel = ocl.k_q4_0_gemv_tex_triple;
+            int arg = 0;
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d2));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_0));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_1));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_2));
+
+            size_t global = (size_t)(ne01_0 + ne01_1 + ne01_2);
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+
+            skipped[found_idx[0]] = 1;
+            skipped[found_idx[1]] = 1;
+            return true;
+        }
+    }
+
+    // Dual fusion (only when ne01 matches, e.g., ffn_gate + ffn_up)
+    if (w0->ne[1] == dst1->src[0]->ne[1]) {
+        int ne01 = (int)w0->ne[1];
+        cl_kernel kernel = ocl.k_q4_0_gemv_tex_dual;
+        int arg = 0;
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d1));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+
+        size_t global[2] = { (size_t)ne01, 2 };
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+
+        skipped[found_idx[0]] = 1;
+        return true;
+    }
+
+    return false;
 }
+
+
+
 
 
 
@@ -1235,9 +1316,14 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
         fprintf(stderr, "[ocl-diag] graph_call=%d n_nodes=%d starting...\n", graph_calls, cgraph->n_nodes);
     }
 
+	std::vector<uint8_t> skipped(cgraph->n_nodes, 0);
 	int submitted = 0;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
+
+		if (skipped[i]) {
+            continue;
+        }
 
         struct ggml_tensor * node = cgraph->nodes[i];
 
@@ -1250,12 +1336,11 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
         switch (node->op) {
 
 			case GGML_OP_MUL_MAT:
-				if (i + 1 < cgraph->n_nodes && try_fuse_dual_q4_0_gemv_tex(ocl, node, cgraph->nodes[i + 1])) {
-					i++;
-				} else {
+				if (!try_fuse_multi_q4_0_gemv_tex(ocl, cgraph, i, skipped)) {
 					ggml_opencl_legacy_mul_mat(ocl, node);
 				}
 				break;
+
 
 			case GGML_OP_ADD:
 				ggml_opencl_legacy_bin_op(ocl, ocl.k_add, node);

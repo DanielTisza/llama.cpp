@@ -621,6 +621,79 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_dual(
 }
 
 
+__kernel void mul_mat_q4_0_f32_gemv_tex_triple(
+    __read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
+    __read_only image2d_t scales_img1, __read_only image2d_t quants_img1,
+    __read_only image2d_t scales_img2, __read_only image2d_t quants_img2,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst0_base, ulong dst0_off,
+    __global       uchar * restrict dst1_base, ulong dst1_off,
+    __global       uchar * restrict dst2_base, ulong dst2_off,
+    int ne00, int ne01_0, int ne01_1, int ne01_2)
+{
+    int gid = get_global_id(0);
+    int total_rows = ne01_0 + ne01_1 + ne01_2;
+    if (gid >= total_rows) return;
+
+    int which;
+    int m;
+    if (gid < ne01_0) {
+        which = 0;
+        m = gid;
+    } else if (gid < ne01_0 + ne01_1) {
+        which = 1;
+        m = gid - ne01_0;
+    } else {
+        which = 2;
+        m = gid - (ne01_0 + ne01_1);
+    }
+
+    int num_blocks = ne00 >> 5;
+    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+
+    const uint4 magic     = (uint4)(0x4B000000u);
+    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+    const uint4 mask0f    = (uint4)(0x0Fu);
+
+    float sum = 0.0f;
+
+    for (int b = 0; b < num_blocks; b++) {
+        int2 coord = (int2)(m, b);
+        float d  = (which == 0) ? read_imagef(scales_img0, q4_sampler, coord).x
+                 : (which == 1) ? read_imagef(scales_img1, q4_sampler, coord).x
+                                : read_imagef(scales_img2, q4_sampler, coord).x;
+        uint4 q4 = (which == 0) ? read_imageui(quants_img0, q4_sampler, coord)
+                 : (which == 1) ? read_imageui(quants_img1, q4_sampler, coord)
+                                : read_imageui(quants_img2, q4_sampler, coord);
+
+        __global const float * restrict xb = x_ptr + (b << 5);
+        float4 acc = (float4)(0.0f);
+        float4 sx  = (float4)(0.0f);
+        float4 xv;
+
+        xv = vload4(0, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(1, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(2, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(3, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(4, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(5, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(6, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(7, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+
+        float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+        float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
+        sum = fma(d, fma(-8388616.0f, sum_x, dot_q), sum);
+    }
+
+    __global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
+                                      : (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
+                                                     : (__global float * restrict)(dst2_base + dst2_off);
+    dst_ptr[m] = sum;
+}
+
+
+
 __kernel void mul_mat_q4_0_f32_gemm_tex(
     __read_only image2d_t scales_img,
     __read_only image2d_t quants_img,
