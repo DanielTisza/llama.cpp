@@ -505,31 +505,35 @@ __constant sampler_t q4_sampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE
 
 
 
-// Helper macro for 1 Q4_0 block with dual-accumulator ILP (breaks RAW dependency chains!)
-#define Q4_0_BLOCK_ILP(q_img, coord_q, xb_ptr, scale_val, sum_acc) do { \
+// Low-VGPR (~24 regs) 2-batch Q4_0 block macro: keeps full 8-wavefront/CU occupancy on TeraScale 2!
+#define Q4_0_BLOCK_2W(q_img, coord_q, xb_ptr, scale_val, sum_acc) do { \
     uint4 q4 = read_imageui((q_img), q4_sampler, (coord_q)); \
-    float4 x0 = vload4(0, (xb_ptr)); \
-    float4 x1 = vload4(1, (xb_ptr)); \
-    float4 x2 = vload4(2, (xb_ptr)); \
-    float4 x3 = vload4(3, (xb_ptr)); \
-    float4 x4 = vload4(4, (xb_ptr)); \
-    float4 x5 = vload4(5, (xb_ptr)); \
-    float4 x6 = vload4(6, (xb_ptr)); \
-    float4 x7 = vload4(7, (xb_ptr)); \
-    float4 sx0 = (x0 + x1) + (x2 + x3); \
-    float4 sx1 = (x4 + x5) + (x6 + x7); \
-    float4 acc0 = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), x0, (float4)(0.0f)); \
-    float4 acc1 = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), x1, (float4)(0.0f)); \
-    acc0 = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), x2, acc0); \
-    acc1 = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), x3, acc1); \
-    acc0 = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), x4, acc0); \
-    acc1 = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), x5, acc1); \
-    acc0 = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), x6, acc0); \
-    acc1 = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), x7, acc1); \
-    acc0 += acc1; \
-    sx0  += sx1; \
-    float dot_q = (acc0.x + acc0.y) + (acc0.z + acc0.w); \
-    float sum_x = (sx0.x  + sx0.y)  + (sx0.z  + sx0.w); \
+    float4 acc = (float4)(0.0f); \
+    float4 sx  = (float4)(0.0f); \
+    { \
+        float4 x0 = vload4(0, (xb_ptr)); \
+        float4 x1 = vload4(1, (xb_ptr)); \
+        float4 x2 = vload4(2, (xb_ptr)); \
+        float4 x3 = vload4(3, (xb_ptr)); \
+        sx += (x0 + x1) + (x2 + x3); \
+        acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), x0, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), x1, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), x2, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), x3, acc); \
+    } \
+    { \
+        float4 x0 = vload4(4, (xb_ptr)); \
+        float4 x1 = vload4(5, (xb_ptr)); \
+        float4 x2 = vload4(6, (xb_ptr)); \
+        float4 x3 = vload4(7, (xb_ptr)); \
+        sx += (x0 + x1) + (x2 + x3); \
+        acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), x0, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), x1, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), x2, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), x3, acc); \
+    } \
+    float dot_q = (acc.x + acc.y) + (acc.z + acc.w); \
+    float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w); \
     (sum_acc) = fma((scale_val), fma(-8388616.0f, sum_x, dot_q), (sum_acc)); \
 } while (0)
 
@@ -550,9 +554,9 @@ __kernel void mul_mat_q4_0_f32_gemv_tex(
 
     int i02 = i12 / r2;
     int num_blocks = ne00 >> 5;
-    int num_b4     = (num_blocks + 3) >> 2;
+    int num_b2     = (num_blocks + 1) >> 1;
     int y_base     = i02 * num_blocks;
-    int sy_base    = i02 * num_b4;
+    int sy_base    = i02 * num_b2;
 
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
@@ -563,21 +567,17 @@ __kernel void mul_mat_q4_0_f32_gemv_tex(
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
-    int b4_end = num_blocks & ~3;
+    int b2_end = num_blocks & ~1;
 
-    for (int b = 0; b < b4_end; b += 4) {
-        float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 2)));
-        Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-        Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-        Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-        Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+    for (int b = 0; b < b2_end; b += 2) {
+        float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 1))).xy;
+        Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+        Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
     }
 
-    for (int b = b4_end; b < num_blocks; b++) {
-        float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 2)));
-        int chan = b & 3;
-        float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-        Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b), x_ptr + (b << 5), d, sum0);
+    if (b2_end < num_blocks) {
+        float d = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b2_end >> 1))).x;
+        Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b2_end), x_ptr + (b2_end << 5), d, sum0);
     }
 
     __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
@@ -608,38 +608,32 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_dual(
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
-    int b4_end = num_blocks & ~3;
+    int b2_end = num_blocks & ~1;
 
-    for (int b = 0; b < b4_end; b += 4) {
-        int2 scoord = (int2)(m, b >> 2);
-        float4 d4 = (which == 0)
-            ? read_imagef(scales_img0, q4_sampler, scoord)
-            : read_imagef(scales_img1, q4_sampler, scoord);
+    for (int b = 0; b < b2_end; b += 2) {
+        int2 scoord = (int2)(m, b >> 1);
+        float2 d2 = (which == 0)
+            ? read_imagef(scales_img0, q4_sampler, scoord).xy
+            : read_imagef(scales_img1, q4_sampler, scoord).xy;
 
         if (which == 0) {
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
         } else {
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
         }
     }
 
-    for (int b = b4_end; b < num_blocks; b++) {
-        int2 scoord = (int2)(m, b >> 2);
-        float4 d4 = (which == 0)
-            ? read_imagef(scales_img0, q4_sampler, scoord)
-            : read_imagef(scales_img1, q4_sampler, scoord);
-        int chan = b & 3;
-        float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
+    if (b2_end < num_blocks) {
+        int2 scoord = (int2)(m, b2_end >> 1);
+        float d = (which == 0)
+            ? read_imagef(scales_img0, q4_sampler, scoord).x
+            : read_imagef(scales_img1, q4_sampler, scoord).x;
         if (which == 0) {
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b), x_ptr + (b << 5), d, sum0);
+            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
         } else {
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b), x_ptr + (b << 5), d, sum0);
+            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
         }
     }
 
@@ -682,101 +676,86 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_triple(
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
-    int b4_end = num_blocks & ~3;
+    int b2_end = num_blocks & ~1;
 
-    for (int b = 0; b < b4_end; b += 4) {
-        int2 scoord = (int2)(m, b >> 2);
-        float4 d4 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord)
-                  : (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord)
-                                 : read_imagef(scales_img2, q4_sampler, scoord);
+    for (int b = 0; b < b2_end; b += 2) {
+        int2 scoord = (int2)(m, b >> 1);
+        float2 d2 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).xy
+                  : (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).xy
+                                 : read_imagef(scales_img2, q4_sampler, scoord).xy;
 
         if (which == 0) {
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
         } else if (which == 1) {
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-            Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
         } else {
-            Q4_0_BLOCK_ILP(quants_img2, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-            Q4_0_BLOCK_ILP(quants_img2, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-            Q4_0_BLOCK_ILP(quants_img2, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-            Q4_0_BLOCK_ILP(quants_img2, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+            Q4_0_BLOCK_2W(quants_img2, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+            Q4_0_BLOCK_2W(quants_img2, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
         }
     }
 
-    for (int b = b4_end; b < num_blocks; b++) {
-        int2 scoord = (int2)(m, b >> 2);
-        float4 d4 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord)
-                  : (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord)
-                                 : read_imagef(scales_img2, q4_sampler, scoord);
-        int chan = b & 3;
-        float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
+    if (b2_end < num_blocks) {
+        int2 scoord = (int2)(m, b2_end >> 1);
+        float d = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).x
+                : (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).x
+                               : read_imagef(scales_img2, q4_sampler, scoord).x;
         if (which == 0) {
-            Q4_0_BLOCK_ILP(quants_img0, (int2)(m, b), x_ptr + (b << 5), d, sum0);
+            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
         } else if (which == 1) {
-			Q4_0_BLOCK_ILP(quants_img1, (int2)(m, b), x_ptr + (b << 5), d, sum0);
-		} else {
-			Q4_0_BLOCK_ILP(quants_img2, (int2)(m, b), x_ptr + (b << 5), d, sum0);
-		}
-}
+            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
+        } else {
+            Q4_0_BLOCK_2W(quants_img2, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
+        }
+    }
 
-
-__global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
-: (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
-: (__global float * restrict)(dst2_base + dst2_off);
-dst_ptr[m] = sum0 + sum1;
+    __global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
+                                      : (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
+                                                     : (__global float * restrict)(dst2_base + dst2_off);
+    dst_ptr[m] = sum0 + sum1;
 }
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_glu(
-__read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
-__read_only image2d_t scales_up,   __read_only image2d_t quants_up,
-__global const uchar * restrict src1_base, ulong src1_off,
-__global       uchar * restrict dst_base,  ulong dst_off,
-int ne00, int ne01, int glu_op)
+    __read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
+    __read_only image2d_t scales_up,   __read_only image2d_t quants_up,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int glu_op)
 {
-int m = get_global_id(0);
-if (m >= ne01) return;
-int num_blocks = ne00 >> 5;
-__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
-const uint4 magic     = (uint4)(0x4B000000u);
-const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
-const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
-const uint4 mask0f    = (uint4)(0x0Fu);
-int b4_end = num_blocks & ~3;
-// 1. Gate dot product (b += 4 + dual accumulators)
-float sg0 = 0.0f, sg1 = 0.0f;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_gate, q4_sampler, (int2)(m, b >> 2));
-Q4_0_BLOCK_ILP(quants_gate, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, sg0);
-Q4_0_BLOCK_ILP(quants_gate, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, sg1);
-Q4_0_BLOCK_ILP(quants_gate, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, sg0);
-Q4_0_BLOCK_ILP(quants_gate, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, sg1);
+    int m = get_global_id(0);
+    if (m >= ne01) return;
+
+    int num_blocks = ne00 >> 5;
+    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+
+    const uint4 magic     = (uint4)(0x4B000000u);
+    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+    const uint4 mask0f    = (uint4)(0x0Fu);
+    int b2_end = num_blocks & ~1;
+
+    float sg0 = 0.0f, sg1 = 0.0f;
+    for (int b = 0; b < b2_end; b += 2) {
+
+float2 d2 = read_imagef(scales_gate, q4_sampler, (int2)(m, b >> 1)).xy;
+Q4_0_BLOCK_2W(quants_gate, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sg0);
+Q4_0_BLOCK_2W(quants_gate, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sg1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_gate, q4_sampler, (int2)(m, b >> 2));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q4_0_BLOCK_ILP(quants_gate, (int2)(m, b), x_ptr + (b << 5), d, sg0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_gate, q4_sampler, (int2)(m, b2_end >> 1)).x;
+Q4_0_BLOCK_2W(quants_gate, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sg0);
 }
 float sum_gate = sg0 + sg1;
-// 2. Up dot product (reuses registers!)
 float su0 = 0.0f, su1 = 0.0f;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_up, q4_sampler, (int2)(m, b >> 2));
-Q4_0_BLOCK_ILP(quants_up, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d4.x, su0);
-Q4_0_BLOCK_ILP(quants_up, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d4.y, su1);
-Q4_0_BLOCK_ILP(quants_up, (int2)(m, b + 2), x_ptr + ((b + 2) << 5), d4.z, su0);
-Q4_0_BLOCK_ILP(quants_up, (int2)(m, b + 3), x_ptr + ((b + 3) << 5), d4.w, su1);
+for (int b = 0; b < b2_end; b += 2) {
+float2 d2 = read_imagef(scales_up, q4_sampler, (int2)(m, b >> 1)).xy;
+Q4_0_BLOCK_2W(quants_up, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, su0);
+Q4_0_BLOCK_2W(quants_up, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, su1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_up, q4_sampler, (int2)(m, b >> 2));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q4_0_BLOCK_ILP(quants_up, (int2)(m, b), x_ptr + (b << 5), d, su0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_up, q4_sampler, (int2)(m, b2_end >> 1)).x;
+Q4_0_BLOCK_2W(quants_up, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, su0);
 }
 float sum_up = su0 + su1;
 float act;
@@ -790,12 +769,9 @@ act = 0.5f * sum_gate * (1.0f + erf(sum_gate * 0.7071067811865475f));
 float inner = 0.7978845608028654f * sum_gate * (1.0f + 0.044715f * sum_gate * sum_gate);
 act = 0.5f * sum_gate * (1.0f + tanh(inner));
 }
-
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
 dst_ptr[m] = act * sum_up;
 }
-
-
 __kernel void mul_mat_q4_0_f32_gemm_tex(
 __read_only image2d_t scales_img,
 __read_only image2d_t quants_img,
@@ -814,9 +790,9 @@ int i12 = z % ne12;
 int i13 = z / ne12;
 int i02 = i12 / r2;
 int num_blocks = ne00 >> 5;
-int num_b4     = (num_blocks + 3) >> 2;
+int num_b2     = (num_blocks + 1) >> 1;
 int y_base     = i02 * num_blocks;
-int sy_base    = i02 * num_b4;
+int sy_base    = i02 * num_b2;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 const uint4 magic     = (uint4)(0x4B000000u);
 const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
@@ -824,55 +800,50 @@ const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
 const uint4 mask0f    = (uint4)(0x0Fu);
 float sum0 = 0.0f;
 float sum1 = 0.0f;
-int b4_end = num_blocks & ~3;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 2)));
-Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 0), x_ptr + ((b + 0) << 5), d4.x, sum0);
-Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 1), x_ptr + ((b + 1) << 5), d4.y, sum1);
-Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 2), x_ptr + ((b + 2) << 5), d4.z, sum0);
-Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b + 3), x_ptr + ((b + 3) << 5), d4.w, sum1);
+int b2_end = num_blocks & ~1;
+for (int b = 0; b < b2_end; b += 2) {
+float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 1))).xy;
+Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
+Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 2)));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q4_0_BLOCK_ILP(quants_img, (int2)(m, y_base + b), x_ptr + (b << 5), d, sum0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b2_end >> 1))).x;
+Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b2_end), x_ptr + (b2_end << 5), d, sum0);
 }
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
 dst_ptr[m] = sum0 + sum1;
 }
-
-#undef Q4_0_BLOCK_ILP
-
-
+#undef Q4_0_BLOCK_2W
 // ============================================================================
-// Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Paths (RGBA Scales + Dual ILP)
+// Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Paths (CL_RG Scales + 2-Batch)
 // ============================================================================
 
-#define Q8_0_BLOCK_ILP(q_img, b_idx, y_row, x_base, scale_val, sum_acc) do { \
-    int tx = (b_idx) << 3; \
-    __global const float * restrict xb = (x_base) + ((b_idx) << 5); \
-    float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 0, (y_row))); \
-    float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 1, (y_row))); \
-    float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 2, (y_row))); \
-    float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 3, (y_row))); \
-    float4 q4 = read_imagef((q_img), q4_sampler, (int2)(tx + 4, (y_row))); \
-    float4 q5 = read_imagef((q_img), q4_sampler, (int2)(tx + 5, (y_row))); \
-    float4 q6 = read_imagef((q_img), q4_sampler, (int2)(tx + 6, (y_row))); \
-    float4 q7 = read_imagef((q_img), q4_sampler, (int2)(tx + 7, (y_row))); \
-    float4 acc0 = fma(q0, vload4(0, xb), (float4)(0.0f)); \
-    float4 acc1 = fma(q1, vload4(1, xb), (float4)(0.0f)); \
-    acc0 = fma(q2, vload4(2, xb), acc0); \
-    acc1 = fma(q3, vload4(3, xb), acc1); \
-    acc0 = fma(q4, vload4(4, xb), acc0); \
-    acc1 = fma(q5, vload4(5, xb), acc1); \
-    acc0 = fma(q6, vload4(6, xb), acc0); \
-    acc1 = fma(q7, vload4(7, xb), acc1); \
-    acc0 += acc1; \
-    (sum_acc) = fma((scale_val), (acc0.x + acc0.y) + (acc0.z + acc0.w), (sum_acc)); \
+#define Q8_0_BLOCK_2W(q_img, b_idx, y_row, x_base, scale_val, sum_acc) do { \
+int tx = (b_idx) << 3;                                                      \
+__global const float * restrict xb = (x_base) + ((b_idx) << 5);             \
+float4 acc = (float4)(0.0f);                                                \
+{                                                                           \
+float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 0, (y_row)));      \
+float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 1, (y_row)));      \
+float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 2, (y_row)));      \
+float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 3, (y_row)));      \
+acc = fma(q0, vload4(0, xb), acc);                                          \
+acc = fma(q1, vload4(1, xb), acc);                                          \
+acc = fma(q2, vload4(2, xb), acc);                                          \
+acc = fma(q3, vload4(3, xb), acc);                                          \
+}                                                                           \
+{                                                                           \
+float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 4, (y_row)));      \
+float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 5, (y_row)));      \
+float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 6, (y_row)));      \
+float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 7, (y_row)));      \
+acc = fma(q0, vload4(4, xb), acc);                                          \
+acc = fma(q1, vload4(5, xb), acc);                                          \
+acc = fma(q2, vload4(6, xb), acc);                                          \
+acc = fma(q3, vload4(7, xb), acc);                                          \
+}                                                                           \
+(sum_acc) = fma((scale_val), (acc.x + acc.y) + (acc.z + acc.w), (sum_acc)); \
 } while (0)
-
-
 
 __kernel void mul_mat_q8_0_f32_gemv_tex(
 __read_only image2d_t scales_img,
@@ -894,25 +865,19 @@ int y = i02 * ne01 + m;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 float sum0 = 0.0f;
 float sum1 = 0.0f;
-int b4_end = num_blocks & ~3;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(b >> 2, y));
-Q8_0_BLOCK_ILP(quants_img, b + 0, y, x_ptr, d4.x, sum0);
-Q8_0_BLOCK_ILP(quants_img, b + 1, y, x_ptr, d4.y, sum1);
-Q8_0_BLOCK_ILP(quants_img, b + 2, y, x_ptr, d4.z, sum0);
-Q8_0_BLOCK_ILP(quants_img, b + 3, y, x_ptr, d4.w, sum1);
+int b2_end = num_blocks & ~1;
+for (int b = 0; b < b2_end; b += 2) {
+float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(b >> 1, y)).xy;
+Q8_0_BLOCK_2W(quants_img, b + 0, y, x_ptr, d2.x, sum0);
+Q8_0_BLOCK_2W(quants_img, b + 1, y, x_ptr, d2.y, sum1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(b >> 2, y));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q8_0_BLOCK_ILP(quants_img, b, y, x_ptr, d, sum0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_img, q4_sampler, (int2)(b2_end >> 1, y)).x;
+Q8_0_BLOCK_2W(quants_img, b2_end, y, x_ptr, d, sum0);
 }
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
 dst_ptr[m] = sum0 + sum1;
 }
-
-
 __kernel void mul_mat_q8_0_f32_gemv_tex_triple(
 __read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
 __read_only image2d_t scales_img1, __read_only image2d_t quants_img1,
@@ -938,52 +903,41 @@ int num_blocks = ne00 >> 5;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
 float sum0 = 0.0f;
 float sum1 = 0.0f;
-int b4_end = num_blocks & ~3;
-for (int b = 0; b < b4_end; b += 4) {
-int2 scoord = (int2)(b >> 2, m);
-float4 d4 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord)
-: (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord)
-: read_imagef(scales_img2, q4_sampler, scoord);
+int b2_end = num_blocks & ~1;
+for (int b = 0; b < b2_end; b += 2) {
+int2 scoord = (int2)(b >> 1, m);
+float2 d2 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).xy
+: (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).xy
+: read_imagef(scales_img2, q4_sampler, scoord).xy;
 if (which == 0) {
-Q8_0_BLOCK_ILP(quants_img0, b + 0, m, x_ptr, d4.x, sum0);
-Q8_0_BLOCK_ILP(quants_img0, b + 1, m, x_ptr, d4.y, sum1);
-Q8_0_BLOCK_ILP(quants_img0, b + 2, m, x_ptr, d4.z, sum0);
-Q8_0_BLOCK_ILP(quants_img0, b + 3, m, x_ptr, d4.w, sum1);
+Q8_0_BLOCK_2W(quants_img0, b + 0, m, x_ptr, d2.x, sum0);
+Q8_0_BLOCK_2W(quants_img0, b + 1, m, x_ptr, d2.y, sum1);
 } else if (which == 1) {
-Q8_0_BLOCK_ILP(quants_img1, b + 0, m, x_ptr, d4.x, sum0);
-Q8_0_BLOCK_ILP(quants_img1, b + 1, m, x_ptr, d4.y, sum1);
-Q8_0_BLOCK_ILP(quants_img1, b + 2, m, x_ptr, d4.z, sum0);
-Q8_0_BLOCK_ILP(quants_img1, b + 3, m, x_ptr, d4.w, sum1);
+Q8_0_BLOCK_2W(quants_img1, b + 0, m, x_ptr, d2.x, sum0);
+Q8_0_BLOCK_2W(quants_img1, b + 1, m, x_ptr, d2.y, sum1);
 } else {
-Q8_0_BLOCK_ILP(quants_img2, b + 0, m, x_ptr, d4.x, sum0);
-Q8_0_BLOCK_ILP(quants_img2, b + 1, m, x_ptr, d4.y, sum1);
-Q8_0_BLOCK_ILP(quants_img2, b + 2, m, x_ptr, d4.z, sum0);
-Q8_0_BLOCK_ILP(quants_img2, b + 3, m, x_ptr, d4.w, sum1);
+Q8_0_BLOCK_2W(quants_img2, b + 0, m, x_ptr, d2.x, sum0);
+Q8_0_BLOCK_2W(quants_img2, b + 1, m, x_ptr, d2.y, sum1);
 }
 }
-for (int b = b4_end; b < num_blocks; b++) {
-int2 scoord = (int2)(b >> 2, m);
-float4 d4 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord)
-: (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord)
-: read_imagef(scales_img2, q4_sampler, scoord);
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
+if (b2_end < num_blocks) {
+int2 scoord = (int2)(b2_end >> 1, m);
+float d = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).x
+: (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).x
+: read_imagef(scales_img2, q4_sampler, scoord).x;
 if (which == 0) {
-Q8_0_BLOCK_ILP(quants_img0, b, m, x_ptr, d, sum0);
+Q8_0_BLOCK_2W(quants_img0, b2_end, m, x_ptr, d, sum0);
 } else if (which == 1) {
-Q8_0_BLOCK_ILP(quants_img1, b, m, x_ptr, d, sum0);
+Q8_0_BLOCK_2W(quants_img1, b2_end, m, x_ptr, d, sum0);
 } else {
-Q8_0_BLOCK_ILP(quants_img2, b, m, x_ptr, d, sum0);
+Q8_0_BLOCK_2W(quants_img2, b2_end, m, x_ptr, d, sum0);
 }
 }
-    __global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
-                                      : (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
-                                                     : (__global float * restrict)(dst2_base + dst2_off);
-    dst_ptr[m] = sum0 + sum1;
+__global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
+: (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
+: (__global float * restrict)(dst2_base + dst2_off);
+dst_ptr[m] = sum0 + sum1;
 }
-
-
-
 __kernel void mul_mat_q8_0_f32_gemv_tex_glu(
 __read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
 __read_only image2d_t scales_up,   __read_only image2d_t quants_up,
@@ -995,35 +949,27 @@ int m = get_global_id(0);
 if (m >= ne01) return;
 int num_blocks = ne00 >> 5;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
-int b4_end = num_blocks & ~3;
+int b2_end = num_blocks & ~1;
 float sg0 = 0.0f, sg1 = 0.0f;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_gate, q4_sampler, (int2)(b >> 2, m));
-Q8_0_BLOCK_ILP(quants_gate, b + 0, m, x_ptr, d4.x, sg0);
-Q8_0_BLOCK_ILP(quants_gate, b + 1, m, x_ptr, d4.y, sg1);
-Q8_0_BLOCK_ILP(quants_gate, b + 2, m, x_ptr, d4.z, sg0);
-Q8_0_BLOCK_ILP(quants_gate, b + 3, m, x_ptr, d4.w, sg1);
+for (int b = 0; b < b2_end; b += 2) {
+float2 d2 = read_imagef(scales_gate, q4_sampler, (int2)(b >> 1, m)).xy;
+Q8_0_BLOCK_2W(quants_gate, b + 0, m, x_ptr, d2.x, sg0);
+Q8_0_BLOCK_2W(quants_gate, b + 1, m, x_ptr, d2.y, sg1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_gate, q4_sampler, (int2)(b >> 2, m));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q8_0_BLOCK_ILP(quants_gate, b, m, x_ptr, d, sg0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_gate, q4_sampler, (int2)(b2_end >> 1, m)).x;
+Q8_0_BLOCK_2W(quants_gate, b2_end, m, x_ptr, d, sg0);
 }
 float sum_gate = sg0 + sg1;
 float su0 = 0.0f, su1 = 0.0f;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_up, q4_sampler, (int2)(b >> 2, m));
-Q8_0_BLOCK_ILP(quants_up, b + 0, m, x_ptr, d4.x, su0);
-Q8_0_BLOCK_ILP(quants_up, b + 1, m, x_ptr, d4.y, su1);
-Q8_0_BLOCK_ILP(quants_up, b + 2, m, x_ptr, d4.z, su0);
-Q8_0_BLOCK_ILP(quants_up, b + 3, m, x_ptr, d4.w, su1);
+for (int b = 0; b < b2_end; b += 2) {
+float2 d2 = read_imagef(scales_up, q4_sampler, (int2)(b >> 1, m)).xy;
+Q8_0_BLOCK_2W(quants_up, b + 0, m, x_ptr, d2.x, su0);
+Q8_0_BLOCK_2W(quants_up, b + 1, m, x_ptr, d2.y, su1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_up, q4_sampler, (int2)(b >> 2, m));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q8_0_BLOCK_ILP(quants_up, b, m, x_ptr, d, su0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_up, q4_sampler, (int2)(b2_end >> 1, m)).x;
+Q8_0_BLOCK_2W(quants_up, b2_end, m, x_ptr, d, su0);
 }
 float sum_up = su0 + su1;
 float act;
@@ -1037,13 +983,9 @@ act = 0.5f * sum_gate * (1.0f + erf(sum_gate * 0.7071067811865475f));
 float inner = 0.7978845608028654f * sum_gate * (1.0f + 0.044715f * sum_gate * sum_gate);
 act = 0.5f * sum_gate * (1.0f + tanh(inner));
 }
-
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
 dst_ptr[m] = act * sum_up;
 }
-
-
-
 __kernel void mul_mat_q8_0_f32_gemm_tex(
 __read_only image2d_t scales_img,
 __read_only image2d_t quants_img,
@@ -1066,25 +1008,22 @@ int y = i02 * ne01 + m;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 float sum0 = 0.0f;
 float sum1 = 0.0f;
-int b4_end = num_blocks & ~3;
-for (int b = 0; b < b4_end; b += 4) {
-float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(b >> 2, y));
-Q8_0_BLOCK_ILP(quants_img, b + 0, y, x_ptr, d4.x, sum0);
-Q8_0_BLOCK_ILP(quants_img, b + 1, y, x_ptr, d4.y, sum1);
-Q8_0_BLOCK_ILP(quants_img, b + 2, y, x_ptr, d4.z, sum0);
-Q8_0_BLOCK_ILP(quants_img, b + 3, y, x_ptr, d4.w, sum1);
+int b2_end = num_blocks & ~1;
+for (int b = 0; b < b2_end; b += 2) {
+float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(b >> 1, y)).xy;
+Q8_0_BLOCK_2W(quants_img, b + 0, y, x_ptr, d2.x, sum0);
+Q8_0_BLOCK_2W(quants_img, b + 1, y, x_ptr, d2.y, sum1);
 }
-for (int b = b4_end; b < num_blocks; b++) {
-float4 d4 = read_imagef(scales_img, q4_sampler, (int2)(b >> 2, y));
-int chan = b & 3;
-float d = (chan == 0) ? d4.x : (chan == 1) ? d4.y : (chan == 2) ? d4.z : d4.w;
-Q8_0_BLOCK_ILP(quants_img, b, y, x_ptr, d, sum0);
+if (b2_end < num_blocks) {
+float d = read_imagef(scales_img, q4_sampler, (int2)(b2_end >> 1, y)).x;
+Q8_0_BLOCK_2W(quants_img, b2_end, y, x_ptr, d, sum0);
 }
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
 dst_ptr[m] = sum0 + sum1;
 }
+#undef Q8_0_BLOCK_2W
 
-#undef Q8_0_BLOCK_ILP
+
 
 
 __kernel void mul_mat_q4_0_f32_gemv_fast(

@@ -317,13 +317,14 @@ static void ggml_backend_ocl_buffer_set_tensor(
                 }
 
 
-				// Q4_0 Create 2D textures with 4x RGBA scale packing for TeraScale 2 TEX + VLIW5!
+
+				// Q4_0: Create 2D textures with 2x CL_RG scale packing (~24 VGPRs -> full 8-wavefront occupancy!)
                 size_t tex_w   = (size_t)ne01;
                 size_t tex_h   = (size_t)num_blocks * (size_t)ne02;
-                size_t num_b4  = (size_t)((num_blocks + 3) >> 2);
-                size_t s_tex_h = num_b4 * (size_t)ne02;
+                size_t num_b2  = (size_t)((num_blocks + 1) >> 1);
+                size_t s_tex_h = num_b2 * (size_t)ne02;
                 if (tex_w <= 16384 && tex_h <= 16384) {
-                    std::vector<uint16_t> tex_scales(tex_w * s_tex_h * 4, 0);
+                    std::vector<uint16_t> tex_scales(tex_w * s_tex_h * 2, 0);
                     std::vector<uint8_t>  tex_quants(tex_w * tex_h * 16);
 
                     for (int i02 = 0; i02 < ne02; i02++) {
@@ -331,14 +332,14 @@ static void ggml_backend_ocl_buffer_set_tensor(
                         const uint16_t * s_scales  = (const uint16_t *)src_slice;
                         const uint8_t  * s_quants  = src_slice + q_off;
 
-                        // Pack 4 consecutive block scales (b, b+1, b+2, b+3) into one RGBA texel at (m, i02*num_b4 + (b>>2))
+                        // Pack 2 consecutive block scales (b, b+1) into one CL_RG texel at (m, i02*num_b2 + (b>>1))
                         for (int b = 0; b < num_blocks; b++) {
-                            size_t sy   = (size_t)i02 * num_b4 + (size_t)(b >> 2);
-                            size_t chan = (size_t)(b & 3);
+                            size_t sy   = (size_t)i02 * num_b2 + (size_t)(b >> 1);
+                            size_t chan = (size_t)(b & 1);
                             const uint16_t * src_row = s_scales + (size_t)b * tex_w;
-                            uint16_t       * dst_row = tex_scales.data() + sy * tex_w * 4;
+                            uint16_t       * dst_row = tex_scales.data() + sy * tex_w * 2;
                             for (size_t m = 0; m < tex_w; m++) {
-                                dst_row[m * 4 + chan] = src_row[m];
+                                dst_row[m * 2 + chan] = src_row[m];
                             }
                         }
 
@@ -347,8 +348,10 @@ static void ggml_backend_ocl_buffer_set_tensor(
                     }
 
                     cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
-                    cl_image_format fmt_scales = { CL_RGBA, CL_HALF_FLOAT };
+                    cl_image_format fmt_scales = { CL_RG,   CL_HALF_FLOAT };
                     cl_image_format fmt_quants = { CL_RGBA, CL_UNSIGNED_INT32 };
+
+
 
                     cl_image_desc desc_s = {};
                     desc_s.image_type   = CL_MEM_OBJECT_IMAGE2D;
@@ -404,19 +407,19 @@ static void ggml_backend_ocl_buffer_set_tensor(
     }
 
 
-	// Q8_0 textures
+	// Q8_0: 2x CL_RG scale packing + CL_SNORM_INT8 hardware decode (~24 VGPRs -> full 8-wavefront occupancy!)
 	if (is_repackable_q8_0(tensor) && offset == 0 && size == ggml_nbytes(tensor)) {
 		const int ne00 = (int)tensor->ne[0];
 		const int ne01 = (int)tensor->ne[1];
 		const int ne02 = (int)tensor->ne[2];
 		const int num_blocks = ne00 >> 5;
 
-		size_t s_w   = (size_t)((num_blocks + 3) >> 2); // 4 scales per RGBA texel!
+		size_t s_w   = (size_t)((num_blocks + 1) >> 1); // 2 scales per CL_RG texel!
 		size_t q_w   = (size_t)num_blocks * 8;
 		size_t tex_h = (size_t)ne01 * (size_t)ne02;
 
 		if (q_w <= 16384 && tex_h <= 16384) {
-			std::vector<float>   tex_scales(s_w * tex_h * 4, 0.0f);
+			std::vector<float>   tex_scales(s_w * tex_h * 2, 0.0f);
 			std::vector<uint8_t> tex_quants(q_w * tex_h * 4);
 			const uint8_t * src_bytes = (const uint8_t *)data;
 
@@ -425,7 +428,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
 				for (int m = 0; m < ne01; m++) {
 					const uint8_t * row = src_slice + (size_t)m * tensor->nb[1];
 					size_t y = (size_t)i02 * (size_t)ne01 + (size_t)m;
-					float   * dst_s = tex_scales.data() + y * s_w * 4;
+					float   * dst_s = tex_scales.data() + y * s_w * 2;
 					uint8_t * dst_q = tex_quants.data() + y * q_w * 4;
 
 					for (int b = 0; b < num_blocks; b++) {
@@ -440,7 +443,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
 			}
 
 			cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
-			cl_image_format fmt_scales = { CL_RGBA, CL_FLOAT };
+			cl_image_format fmt_scales = { CL_RG,   CL_FLOAT };
 			cl_image_format fmt_quants = { CL_RGBA, CL_SNORM_INT8 };
 
 
