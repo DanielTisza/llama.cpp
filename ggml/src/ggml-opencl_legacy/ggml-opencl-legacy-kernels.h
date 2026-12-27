@@ -693,6 +693,94 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_triple(
 }
 
 
+__kernel void mul_mat_q4_0_f32_gemv_tex_glu(
+    __read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
+    __read_only image2d_t scales_up,   __read_only image2d_t quants_up,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int glu_op)
+{
+    int m = get_global_id(0);
+    if (m >= ne01) return;
+
+    int num_blocks = ne00 >> 5;
+    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+
+    const uint4 magic     = (uint4)(0x4B000000u);
+    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+    const uint4 mask0f    = (uint4)(0x0Fu);
+
+    // 1. Compute gate dot product
+    float sum_gate = 0.0f;
+    for (int b = 0; b < num_blocks; b++) {
+        int2 coord = (int2)(m, b);
+        float d  = read_imagef(scales_gate, q4_sampler, coord).x;
+        uint4 q4 = read_imageui(quants_gate, q4_sampler, coord);
+
+        __global const float * restrict xb = x_ptr + (b << 5);
+        float4 acc = (float4)(0.0f);
+        float4 sx  = (float4)(0.0f);
+        float4 xv;
+
+        xv = vload4(0, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(1, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(2, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(3, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(4, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(5, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(6, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(7, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+
+        float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+        float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
+        sum_gate = fma(d, fma(-8388616.0f, sum_x, dot_q), sum_gate);
+    }
+
+    // 2. Compute up dot product (reuses the exact same acc/sx/xv registers -> zero VGPR increase!)
+    float sum_up = 0.0f;
+    for (int b = 0; b < num_blocks; b++) {
+        int2 coord = (int2)(m, b);
+        float d  = read_imagef(scales_up, q4_sampler, coord).x;
+        uint4 q4 = read_imageui(quants_up, q4_sampler, coord);
+
+        __global const float * restrict xb = x_ptr + (b << 5);
+        float4 acc = (float4)(0.0f);
+        float4 sx  = (float4)(0.0f);
+        float4 xv;
+
+        xv = vload4(0, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(1, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(2, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(3, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(4, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(5, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(6, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(7, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+
+        float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+        float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
+        sum_up = fma(d, fma(-8388616.0f, sum_x, dot_q), sum_up);
+    }
+
+    // 3. Apply GLU activation in-register and write final FFN hidden state
+    float act;
+    if (glu_op == 2) { // SWIGLU
+        act = sum_gate / (1.0f + exp(-sum_gate));
+    } else if (glu_op == 0) { // REGLU
+        act = max(0.0f, sum_gate);
+    } else if (glu_op == 3) { // GEGLU_ERF (used by Gemma 3)
+        act = 0.5f * sum_gate * (1.0f + erf(sum_gate * 0.7071067811865475f));
+    } else { // GEGLU / GEGLU_QUICK
+        float inner = 0.7978845608028654f * sum_gate * (1.0f + 0.044715f * sum_gate * sum_gate);
+        act = 0.5f * sum_gate * (1.0f + tanh(inner));
+    }
+
+    __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
+    dst_ptr[m] = act * sum_up;
+}
+
+
 
 __kernel void mul_mat_q4_0_f32_gemm_tex(
     __read_only image2d_t scales_img,

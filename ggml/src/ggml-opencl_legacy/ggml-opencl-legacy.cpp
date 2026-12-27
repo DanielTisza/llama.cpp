@@ -60,6 +60,7 @@ struct ggml_opencl_legacy_state {
 	cl_kernel 		k_q4_0_gemm_tex  = nullptr;
 	cl_kernel 		k_q4_0_gemv_tex_dual = nullptr;
 	cl_kernel 		k_q4_0_gemv_tex_triple = nullptr;
+	cl_kernel 		k_q4_0_gemv_tex_glu    = nullptr;
 	
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
@@ -144,6 +145,7 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q4_0_gemm_tex  = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex",       &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_dual = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_dual", &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_triple = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_triple", &err); CL_CHECK(err);
+			state.k_q4_0_gemv_tex_glu    = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_glu",    &err); CL_CHECK(err);
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
                           state.device_name.c_str(), state.vram_total / (1024 * 1024));
@@ -1265,9 +1267,67 @@ static bool try_fuse_multi_q4_0_gemv_tex(
         }
     }
 
-    // Dual fusion (only when ne01 matches, e.g., ffn_gate + ffn_up)
+
+	// Dual fusion (only when ne01 matches, e.g., ffn_gate + ffn_up)
     if (w0->ne[1] == dst1->src[0]->ne[1]) {
         int ne01 = (int)w0->ne[1];
+
+        // Check if a following GGML_OP_GLU consumes (dst0, dst1) directly!
+        for (int g = found_idx[0] + 1; g < cgraph->n_nodes && g <= found_idx[0] + 4; g++) {
+            struct ggml_tensor * glu_node = cgraph->nodes[g];
+            if ((glu_node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(glu_node)) continue;
+
+            if (glu_node->op == GGML_OP_GLU && !skipped[g] && glu_node->src[1] != nullptr) {
+                int glu_op  = ((const int32_t *)glu_node->op_params)[0];
+                int swapped = ((const int32_t *)glu_node->op_params)[1];
+
+                // Determine which tensor is gate (activated) and which is up (linear)
+                bool d0_is_gate = (!swapped && glu_node->src[0] == dst0 && glu_node->src[1] == dst1) ||
+                                  ( swapped && glu_node->src[0] == dst1 && glu_node->src[1] == dst0);
+                bool d1_is_gate = (!swapped && glu_node->src[0] == dst1 && glu_node->src[1] == dst0) ||
+                                  ( swapped && glu_node->src[0] == dst0 && glu_node->src[1] == dst1);
+
+                if (d0_is_gate || d1_is_gate) {
+                    cl_mem s_gate = d0_is_gate ? s0 : s1;
+                    cl_mem q_gate = d0_is_gate ? q0 : q1;
+                    cl_mem s_up   = d0_is_gate ? s1 : s0;
+                    cl_mem q_up   = d0_is_gate ? q1 : q0;
+
+                    cl_mem mem_d_glu = nullptr;
+                    cl_ulong off_d_glu = 0;
+                    get_tensor_cl_mem(glu_node, mem_d_glu, off_d_glu);
+
+                    cl_kernel kernel = ocl.k_q4_0_gemv_tex_glu;
+                    int arg = 0;
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_gate));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_gate));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_up));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_up));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d_glu));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d_glu));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+                    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &glu_op));
+
+                    size_t global = (size_t)ne01;
+                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+
+                    skipped[found_idx[0]] = 1;
+                    skipped[g] = 1;
+                    return true;
+                }
+            }
+            // Stop scanning if an intermediate compute op touches dst0 or dst1
+            if (glu_node->op != GGML_OP_NONE && glu_node->op != GGML_OP_RESHAPE &&
+                glu_node->op != GGML_OP_VIEW && glu_node->op != GGML_OP_PERMUTE &&
+                glu_node->op != GGML_OP_TRANSPOSE) {
+                break;
+            }
+        }
+
+        // Fallback: dual GEMV without GLU fusion
         cl_kernel kernel = ocl.k_q4_0_gemv_tex_dual;
         int arg = 0;
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
@@ -1289,6 +1349,8 @@ static bool try_fuse_multi_q4_0_gemv_tex(
         skipped[found_idx[0]] = 1;
         return true;
     }
+
+
 
     return false;
 }
