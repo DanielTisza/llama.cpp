@@ -329,6 +329,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
                     cl_mem s_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_scales, &desc_s, tex_scales.data(), &img_err1);
                     cl_mem q_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_quants, &desc_q, tex_quants.data(), &img_err2);
 
+
                     if (img_err1 == CL_SUCCESS && img_err2 == CL_SUCCESS) {
                         auto it = ctx->tex_map.find(tensor_offset);
                         if (it != ctx->tex_map.end()) {
@@ -339,6 +340,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
                         if (repacked_count <= 3) {
                             fprintf(stderr, "[ocl-diag] uploaded texture2D (%zux%zu) for '%s'\n", tex_w, tex_h, tensor->name);
                         }
+                        return;
                     } else {
                         if (s_img) clReleaseMemObject(s_img);
                         if (q_img) clReleaseMemObject(q_img);
@@ -349,6 +351,8 @@ static void ggml_backend_ocl_buffer_set_tensor(
 
                 CL_CHECK(clEnqueueWriteBuffer(ocl.queue, ctx->mem, CL_TRUE, tensor_offset, total_bytes, repacked.data(), 0, nullptr, nullptr));
                 return;
+
+
 
 
             } else {
@@ -1550,7 +1554,7 @@ static void ggml_backend_ocl_device_get_memory(ggml_backend_dev_t dev, size_t * 
     GGML_UNUSED(dev);
     size_t vram = get_ocl_state().vram_total;
 
-	size_t reserve = 384 * 1024 * 1024;
+	size_t reserve = 256 * 1024 * 1024;
 
     size_t safe_free = vram > reserve ? (vram - reserve) : 0;
     static bool printed = false;
