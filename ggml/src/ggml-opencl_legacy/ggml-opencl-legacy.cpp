@@ -1609,7 +1609,7 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
                 GGML_ABORT("%s: unsupported op %s\n", __func__, ggml_op_desc(node));
         }
 
-		if (++submitted % 8 == 0) {
+		if (++submitted % 64 == 0) {
             clFlush(ocl.queue);
         }
 
