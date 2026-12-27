@@ -585,8 +585,11 @@ __kernel void mul_mat_q4_0_f32_gemm_tex(
 
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
-    const uint4 magic = (uint4)(0x4B000000u);
-    const float4 bias = (float4)(8388616.0f);
+    const uint4 magic     = (uint4)(0x4B000000u);
+    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+    const uint4 mask0f    = (uint4)(0x0Fu);
+
     float sum = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
@@ -594,28 +597,23 @@ __kernel void mul_mat_q4_0_f32_gemm_tex(
         float d  = read_imagef(scales_img, q4_sampler, coord).x;
         uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
 
-        uint4 q_lo  = (uint4)(q4.x, q4.x >> 8, q4.x >> 16, q4.x >> 24) & (uint4)(0x0Fu);
-        uint4 q_hi  = (uint4)(q4.y, q4.y >> 8, q4.y >> 16, q4.y >> 24) & (uint4)(0x0Fu);
-        uint4 q2_lo = (uint4)(q4.z, q4.z >> 8, q4.z >> 16, q4.z >> 24) & (uint4)(0x0Fu);
-        uint4 q2_hi = (uint4)(q4.w, q4.w >> 8, q4.w >> 16, q4.w >> 24) & (uint4)(0x0Fu);
-
-        uint4 u_lo  = (uint4)(q4.x >> 4, q4.x >> 12, q4.x >> 20, q4.x >> 28) & (uint4)(0x0Fu);
-        uint4 u_hi  = (uint4)(q4.y >> 4, q4.y >> 12, q4.y >> 20, q4.y >> 28) & (uint4)(0x0Fu);
-        uint4 u2_lo = (uint4)(q4.z >> 4, q4.z >> 12, q4.z >> 20, q4.z >> 28) & (uint4)(0x0Fu);
-        uint4 u2_hi = (uint4)(q4.w >> 4, q4.w >> 12, q4.w >> 20, q4.w >> 28) & (uint4)(0x0Fu);
-
         __global const float * restrict xb = x_ptr + (b << 5);
         float4 acc = (float4)(0.0f);
-        acc = fma(as_float4(magic | q_lo)  - bias, vload4(0, xb), acc);
-        acc = fma(as_float4(magic | q_hi)  - bias, vload4(1, xb), acc);
-        acc = fma(as_float4(magic | q2_lo) - bias, vload4(2, xb), acc);
-        acc = fma(as_float4(magic | q2_hi) - bias, vload4(3, xb), acc);
-        acc = fma(as_float4(magic | u_lo)  - bias, vload4(4, xb), acc);
-        acc = fma(as_float4(magic | u_hi)  - bias, vload4(5, xb), acc);
-        acc = fma(as_float4(magic | u2_lo) - bias, vload4(6, xb), acc);
-        acc = fma(as_float4(magic | u2_hi) - bias, vload4(7, xb), acc);
+        float4 sx  = (float4)(0.0f);
+        float4 xv;
 
-        sum = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum);
+        xv = vload4(0, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(1, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(2, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(3, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
+        xv = vload4(4, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(5, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(6, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
+        xv = vload4(7, xb); sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+
+        float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+        float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
+        sum = fma(d, fma(-8388616.0f, sum_x, dot_q), sum);
     }
 
     __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
