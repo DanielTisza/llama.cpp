@@ -68,6 +68,7 @@ struct ggml_opencl_legacy_state {
 	
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
+	size_t			max_alloc_size = 512 * 1024 * 1024;
 };
 
 static ggml_opencl_legacy_state & get_ocl_state() {
@@ -101,6 +102,10 @@ static ggml_opencl_legacy_state & get_ocl_state() {
             cl_ulong mem_size = 0;
             clGetDeviceInfo(state.device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(mem_size), &mem_size, nullptr);
             state.vram_total = (size_t)mem_size;
+
+			cl_ulong max_alloc = 0;
+			clGetDeviceInfo(state.device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max_alloc), &max_alloc, nullptr);
+			if (max_alloc > 0) state.max_alloc_size = (size_t)max_alloc;
 
             cl_int err = CL_SUCCESS;
             state.context = clCreateContext(nullptr, 1, &state.device, nullptr, nullptr, &err);
@@ -311,31 +316,44 @@ static void ggml_backend_ocl_buffer_set_tensor(
                     }
                 }
 
-				// Create 2D textures so TeraScale 2 uses its L1/L2 Texture Cache!
-                size_t tex_w = (size_t)ne01;
-                size_t tex_h = (size_t)num_blocks * (size_t)ne02;
+
+				// Q4_0 Create 2D textures with 4x RGBA scale packing for TeraScale 2 TEX + VLIW5!
+                size_t tex_w   = (size_t)ne01;
+                size_t tex_h   = (size_t)num_blocks * (size_t)ne02;
+                size_t num_b4  = (size_t)((num_blocks + 3) >> 2);
+                size_t s_tex_h = num_b4 * (size_t)ne02;
                 if (tex_w <= 16384 && tex_h <= 16384) {
-                    std::vector<uint16_t> tex_scales(tex_w * tex_h);
+                    std::vector<uint16_t> tex_scales(tex_w * s_tex_h * 4, 0);
                     std::vector<uint8_t>  tex_quants(tex_w * tex_h * 16);
 
                     for (int i02 = 0; i02 < ne02; i02++) {
-                        const uint8_t  * src_slice  = repacked.data() + (size_t)i02 * slice_bytes;
-                        const uint16_t * s_scales   = (const uint16_t *)src_slice;
-                        const uint8_t  * s_quants   = src_slice + q_off;
+                        const uint8_t  * src_slice = repacked.data() + (size_t)i02 * slice_bytes;
+                        const uint16_t * s_scales  = (const uint16_t *)src_slice;
+                        const uint8_t  * s_quants  = src_slice + q_off;
+
+                        // Pack 4 consecutive block scales (b, b+1, b+2, b+3) into one RGBA texel at (m, i02*num_b4 + (b>>2))
+                        for (int b = 0; b < num_blocks; b++) {
+                            size_t sy   = (size_t)i02 * num_b4 + (size_t)(b >> 2);
+                            size_t chan = (size_t)(b & 3);
+                            const uint16_t * src_row = s_scales + (size_t)b * tex_w;
+                            uint16_t       * dst_row = tex_scales.data() + sy * tex_w * 4;
+                            for (size_t m = 0; m < tex_w; m++) {
+                                dst_row[m * 4 + chan] = src_row[m];
+                            }
+                        }
 
                         size_t row_off = (size_t)i02 * (size_t)num_blocks * tex_w;
-                        std::memcpy(tex_scales.data() + row_off, s_scales, (size_t)num_blocks * tex_w * sizeof(uint16_t));
                         std::memcpy(tex_quants.data() + row_off * 16, s_quants, (size_t)num_blocks * tex_w * 16);
                     }
 
                     cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
-                    cl_image_format fmt_scales = { CL_R,    CL_HALF_FLOAT };
+                    cl_image_format fmt_scales = { CL_RGBA, CL_HALF_FLOAT };
                     cl_image_format fmt_quants = { CL_RGBA, CL_UNSIGNED_INT32 };
 
                     cl_image_desc desc_s = {};
                     desc_s.image_type   = CL_MEM_OBJECT_IMAGE2D;
                     desc_s.image_width  = tex_w;
-                    desc_s.image_height = tex_h;
+                    desc_s.image_height = s_tex_h;
 
                     cl_image_desc desc_q = {};
                     desc_q.image_type   = CL_MEM_OBJECT_IMAGE2D;
@@ -344,6 +362,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
 
                     cl_mem s_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_scales, &desc_s, tex_scales.data(), &img_err1);
                     cl_mem q_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_quants, &desc_q, tex_quants.data(), &img_err2);
+
 
 
                     if (img_err1 == CL_SUCCESS && img_err2 == CL_SUCCESS) {
@@ -385,43 +404,46 @@ static void ggml_backend_ocl_buffer_set_tensor(
     }
 
 
+	// Q8_0 textures
 	if (is_repackable_q8_0(tensor) && offset == 0 && size == ggml_nbytes(tensor)) {
-        const int ne00 = (int)tensor->ne[0];
-        const int ne01 = (int)tensor->ne[1];
-        const int ne02 = (int)tensor->ne[2];
-        const int num_blocks = ne00 >> 5;
+		const int ne00 = (int)tensor->ne[0];
+		const int ne01 = (int)tensor->ne[1];
+		const int ne02 = (int)tensor->ne[2];
+		const int num_blocks = ne00 >> 5;
 
-        size_t s_w = (size_t)num_blocks;
-        size_t q_w = (size_t)num_blocks * 8;
-        size_t tex_h = (size_t)ne01 * (size_t)ne02;
+		size_t s_w   = (size_t)((num_blocks + 3) >> 2); // 4 scales per RGBA texel!
+		size_t q_w   = (size_t)num_blocks * 8;
+		size_t tex_h = (size_t)ne01 * (size_t)ne02;
 
-        if (q_w <= 16384 && tex_h <= 16384) {
-            std::vector<float>   tex_scales(s_w * tex_h);
-            std::vector<uint8_t> tex_quants(q_w * tex_h * 4);
-            const uint8_t * src_bytes = (const uint8_t *)data;
+		if (q_w <= 16384 && tex_h <= 16384) {
+			std::vector<float>   tex_scales(s_w * tex_h * 4, 0.0f);
+			std::vector<uint8_t> tex_quants(q_w * tex_h * 4);
+			const uint8_t * src_bytes = (const uint8_t *)data;
 
-            for (int i02 = 0; i02 < ne02; i02++) {
-                const uint8_t * src_slice = src_bytes + (size_t)i02 * tensor->nb[2];
-                for (int m = 0; m < ne01; m++) {
-                    const uint8_t * row = src_slice + (size_t)m * tensor->nb[1];
-                    size_t y = (size_t)i02 * (size_t)ne01 + (size_t)m;
-                    float   * dst_s = tex_scales.data() + y * s_w;
-                    uint8_t * dst_q = tex_quants.data() + y * q_w * 4;
+			for (int i02 = 0; i02 < ne02; i02++) {
+				const uint8_t * src_slice = src_bytes + (size_t)i02 * tensor->nb[2];
+				for (int m = 0; m < ne01; m++) {
+					const uint8_t * row = src_slice + (size_t)m * tensor->nb[1];
+					size_t y = (size_t)i02 * (size_t)ne01 + (size_t)m;
+					float   * dst_s = tex_scales.data() + y * s_w * 4;
+					uint8_t * dst_q = tex_quants.data() + y * q_w * 4;
 
-                    for (int b = 0; b < num_blocks; b++) {
-                        const uint8_t * blk = row + (size_t)b * 34;
-                        uint16_t h_bits = 0;
-                        std::memcpy(&h_bits, blk, 2);
-                        // Pre-multiply scale by 127.0f to cancel CL_SNORM_INT8 (/127.0f) in hardware!
-                        dst_s[b] = ggml_fp16_to_fp32(h_bits) * 127.0f;
-                        std::memcpy(dst_q + (size_t)b * 32, blk + 2, 32);
-                    }
-                }
-            }
+					for (int b = 0; b < num_blocks; b++) {
+						const uint8_t * blk = row + (size_t)b * 34;
+						uint16_t h_bits = 0;
+						std::memcpy(&h_bits, blk, 2);
+						// Pre-multiply scale by 127.0f to cancel CL_SNORM_INT8 (/127.0f) in hardware!
+						dst_s[b] = ggml_fp16_to_fp32(h_bits) * 127.0f;
+						std::memcpy(dst_q + (size_t)b * 32, blk + 2, 32);
+					}
+				}
+			}
 
-            cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
-            cl_image_format fmt_scales = { CL_R,    CL_FLOAT };
-            cl_image_format fmt_quants = { CL_RGBA, CL_SNORM_INT8 };
+			cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
+			cl_image_format fmt_scales = { CL_RGBA, CL_FLOAT };
+			cl_image_format fmt_quants = { CL_RGBA, CL_SNORM_INT8 };
+
+
 
             cl_image_desc desc_s = {};
             desc_s.image_type   = CL_MEM_OBJECT_IMAGE2D;
@@ -521,6 +543,13 @@ static size_t ggml_backend_ocl_buft_get_alignment(ggml_backend_buffer_type_t buf
     return 128;
 }
 
+static size_t ggml_backend_ocl_buft_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    // Leave 4096 bytes of headroom for the padding added inside alloc_buffer
+    size_t max_sz = get_ocl_state().max_alloc_size;
+    return max_sz > 4096 ? (max_sz - 4096) : max_sz;
+}
+
 static bool ggml_backend_ocl_buft_is_host(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return false;
@@ -531,11 +560,12 @@ static const struct ggml_backend_buffer_type_i ggml_backend_ocl_buft_i = {
     /* .alloc_buffer     = */ ggml_backend_ocl_buft_alloc_buffer,
     /* .alloc_buffer_n   = */ NULL,
     /* .get_alignment    = */ ggml_backend_ocl_buft_get_alignment,
-    /* .get_max_size     = */ NULL,
+    /* .get_max_size     = */ ggml_backend_ocl_buft_get_max_size,
     /* .get_alloc_size   = */ NULL,
     /* .get_alloc_size_n = */ NULL,
     /* .is_host          = */ ggml_backend_ocl_buft_is_host,
 };
+
 
 static ggml_backend_buffer_type_t ggml_backend_opencl_legacy_buffer_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_ocl_buft = {
