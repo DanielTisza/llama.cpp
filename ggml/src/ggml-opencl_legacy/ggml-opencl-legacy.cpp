@@ -663,8 +663,9 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-                size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
-                CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+				size_t global[3] = { (size_t)ne01, (size_t)((ne11 + 3) / 4), (size_t)(ne12 * ne13) };
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
                 return;
             }
         }
@@ -723,8 +724,10 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-                size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
-                CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
+				size_t global[3] = { (size_t)ne01, (size_t)((ne11 + 3) / 4), (size_t)(ne12 * ne13) };
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+
                 return;
             }
         }
@@ -1529,6 +1532,7 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
 
     //bool profile_this = (graph_calls >= 10 && graph_calls <= 60);
 	//bool profile_this = (graph_calls >= 10 && graph_calls <= 20);
+	//bool profile_this = (graph_calls >= 15 && graph_calls <= 35);
 	bool profile_this = false;
 
     static double op_ms[GGML_OP_COUNT] = { 0 };
@@ -1638,7 +1642,8 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
         }
     }
 
-	if (graph_calls == 60) {
+	//if (graph_calls == 60) {
+	if (graph_calls == 35) {
         fprintf(stderr, "\n[ocl-diag] === 50-subgraph GPU Op Timing Breakdown ===\n");
         for (int op = 0; op < GGML_OP_COUNT; op++) {
             if (op_cnt[op] > 0) {
