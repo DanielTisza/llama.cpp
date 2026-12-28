@@ -864,12 +864,14 @@ __kernel void mul_mat_q8_0_f32_gemv_tex(
     int i02 = i12 / r2;
     int num_blocks = ne00 >> 5;
     int y = i02 * ne01 + m;
+	int sy_base = i02 * num_blocks;
 
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
     float sum = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
-        float d127 = read_imagef(scales_img, q4_sampler, (int2)(b, y)).x;
+		float d127 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + b)).x;
+
         int tx = b << 3;
 
         float4 acc = (float4)(0.0f);
@@ -919,9 +921,11 @@ __kernel void mul_mat_q8_0_f32_gemv_tex_triple(
     float sum = 0.0f;
 
     for (int b = 0; b < num_blocks; b++) {
-        float d127 = (which == 0) ? read_imagef(scales_img0, q4_sampler, (int2)(b, m)).x
-                   : (which == 1) ? read_imagef(scales_img1, q4_sampler, (int2)(b, m)).x
-                                  : read_imagef(scales_img2, q4_sampler, (int2)(b, m)).x;
+
+		float d127 = (which == 0) ? read_imagef(scales_img0, q4_sampler, (int2)(m, b)).x
+           : (which == 1) ? read_imagef(scales_img1, q4_sampler, (int2)(m, b)).x
+                          : read_imagef(scales_img2, q4_sampler, (int2)(m, b)).x;
+
         int tx = b << 3;
         float4 acc = (float4)(0.0f);
         __global const float * restrict xb = x_ptr + (b << 5);
@@ -979,7 +983,9 @@ __kernel void mul_mat_q8_0_f32_gemv_tex_glu(
 
     float sum_gate = 0.0f;
     for (int b = 0; b < num_blocks; b++) {
-        float d127 = read_imagef(scales_gate, q4_sampler, (int2)(b, m)).x;
+
+		float d127 = read_imagef(scales_gate, q4_sampler, (int2)(m, b)).x;
+
         int tx = b << 3;
         float4 acc = (float4)(0.0f);
         __global const float * restrict xb = x_ptr + (b << 5);
@@ -998,7 +1004,10 @@ __kernel void mul_mat_q8_0_f32_gemv_tex_glu(
 
     float sum_up = 0.0f;
     for (int b = 0; b < num_blocks; b++) {
-        float d127 = read_imagef(scales_up, q4_sampler, (int2)(b, m)).x;
+
+		float d127 = read_imagef(scales_up, q4_sampler, (int2)(m, b)).x;
+
+
         int tx = b << 3;
         float4 acc = (float4)(0.0f);
         __global const float * restrict xb = x_ptr + (b << 5);
@@ -1052,13 +1061,16 @@ __kernel void mul_mat_q8_0_f32_gemm_tex(
 	int i02 = i12 / r2;
 	int num_blocks = ne00 >> 5;
 	int y = i02 * ne01 + m;
+	int sy_base = i02 * num_blocks;
 
 	__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
 	float sum = 0.0f;
 
 	for (int b = 0; b < num_blocks; b++) {
-		float d127 = read_imagef(scales_img, q4_sampler, (int2)(b, y)).x;
+		
+		float d127 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + b)).x;
+
 		int tx = b << 3;
 		float4 acc = (float4)(0.0f);
 		__global const float * restrict xb = x_ptr + (b << 5);
