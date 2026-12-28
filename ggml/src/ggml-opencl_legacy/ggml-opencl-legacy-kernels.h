@@ -501,12 +501,45 @@ __kernel void mul_mat_q4_0_f32_gemm_coalesced(
 }
 
 
+
+
+
 __constant sampler_t q4_sampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE | CLK_FILTER_NEAREST;
 
+// Low-VGPR (~22 regs) 1-block Q4_0 macro reading x from __local float * xb_ptr
+#define Q4_0_BLOCK_LDS(q_img, coord_q, xb_ptr, scale_val, sum_acc) do { \
+    uint4 q4 = read_imageui((q_img), q4_sampler, (coord_q)); \
+    float4 acc = (float4)(0.0f); \
+    float4 sx  = (float4)(0.0f); \
+    { \
+        float4 x0 = vload4(0, (xb_ptr)); \
+        float4 x1 = vload4(1, (xb_ptr)); \
+        float4 x2 = vload4(2, (xb_ptr)); \
+        float4 x3 = vload4(3, (xb_ptr)); \
+        sx += (x0 + x1) + (x2 + x3); \
+        acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), x0, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), x1, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), x2, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), x3, acc); \
+    } \
+    { \
+        float4 x0 = vload4(4, (xb_ptr)); \
+        float4 x1 = vload4(5, (xb_ptr)); \
+        float4 x2 = vload4(6, (xb_ptr)); \
+        float4 x3 = vload4(7, (xb_ptr)); \
+        sx += (x0 + x1) + (x2 + x3); \
+        acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), x0, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), x1, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), x2, acc); \
+        acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), x3, acc); \
+    } \
+    float dot_q = (acc.x + acc.y) + (acc.z + acc.w); \
+    float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w); \
+    (sum_acc) = fma((scale_val), fma(-8388616.0f, sum_x, dot_q), (sum_acc)); \
+} while (0)
 
-
-// Low-VGPR (~24 regs) 2-batch Q4_0 block macro: keeps full 8-wavefront/CU occupancy on TeraScale 2!
-#define Q4_0_BLOCK_2W(q_img, coord_q, xb_ptr, scale_val, sum_acc) do { \
+// Direct global x_ptr variant for multi-head attention (ne12 > 1)
+#define Q4_0_BLOCK_GLOB(q_img, coord_q, xb_ptr, scale_val, sum_acc) do { \
     uint4 q4 = read_imageui((q_img), q4_sampler, (coord_q)); \
     float4 acc = (float4)(0.0f); \
     float4 sx  = (float4)(0.0f); \
@@ -538,7 +571,53 @@ __constant sampler_t q4_sampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE
 } while (0)
 
 __kernel void mul_mat_q4_0_f32_gemv_tex(
-    __read_only image2d_t scales_img,
+    __global const ushort * restrict scales_buf,
+    __read_only image2d_t quants_img,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01,
+    ulong nb12, ulong nb13,
+    ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m   = get_global_id(0);
+    int lid = get_local_id(0);
+    int num_blocks = ne00 >> 5;
+
+    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+    __local float lx[256];
+
+    const uint4 magic     = (uint4)(0x4B000000u);
+    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+    const uint4 mask0f    = (uint4)(0x0Fu);
+
+    float sum = 0.0f;
+
+    for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+        int x_idx = (b_base << 5) + lid;
+        lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (m < ne01) {
+            int blocks_in_tile = min(8, num_blocks - b_base);
+            for (int s = 0; s < blocks_in_tile; s++) {
+                int b = b_base + s;
+                float d = fast_f16_to_f32(scales_buf[(size_t)b * (size_t)ne01 + (size_t)m]);
+                Q4_0_BLOCK_LDS(quants_img, (int2)(m, b), lx + (s << 5), d, sum);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (m < ne01) {
+        __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
+        dst_ptr[m] = sum;
+    }
+}
+
+__kernel void mul_mat_q4_0_f32_gemv_tex_direct(
+    __global const ushort * restrict scales_buf,
     __read_only image2d_t quants_img,
     __global const uchar * restrict src1_base, ulong src1_off,
     __global       uchar * restrict dst_base,  ulong dst_off,
@@ -554,40 +633,29 @@ __kernel void mul_mat_q4_0_f32_gemv_tex(
 
     int i02 = i12 / r2;
     int num_blocks = ne00 >> 5;
-    int num_b2     = (num_blocks + 1) >> 1;
     int y_base     = i02 * num_blocks;
-    int sy_base    = i02 * num_b2;
-
-    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+    __global const ushort * restrict s_slice = scales_buf + (size_t)i02 * (size_t)num_blocks * (size_t)ne01;
+    __global const float  * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
     const uint4 magic     = (uint4)(0x4B000000u);
     const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
     const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
     const uint4 mask0f    = (uint4)(0x0Fu);
 
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-    int b2_end = num_blocks & ~1;
-
-    for (int b = 0; b < b2_end; b += 2) {
-        float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 1))).xy;
-        Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-        Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
-    }
-
-    if (b2_end < num_blocks) {
-        float d = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b2_end >> 1))).x;
-        Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b2_end), x_ptr + (b2_end << 5), d, sum0);
+    float sum = 0.0f;
+    for (int b = 0; b < num_blocks; b++) {
+        float d = fast_f16_to_f32(s_slice[(size_t)b * (size_t)ne01 + (size_t)m]);
+        Q4_0_BLOCK_GLOB(quants_img, (int2)(m, y_base + b), x_ptr + (b << 5), d, sum);
     }
 
     __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-    dst_ptr[m] = sum0 + sum1;
+    dst_ptr[m] = sum;
 }
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_dual(
-    __read_only image2d_t scales_img0,
+    __global const ushort * restrict scales_buf0,
     __read_only image2d_t quants_img0,
-    __read_only image2d_t scales_img1,
+    __global const ushort * restrict scales_buf1,
     __read_only image2d_t quants_img1,
     __global const uchar * restrict src1_base, ulong src1_off,
     __global       uchar * restrict dst0_base, ulong dst0_off,
@@ -595,58 +663,54 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_dual(
     int ne00, int ne01)
 {
     int m     = get_global_id(0);
+    int lid   = get_local_id(0);
     int which = get_global_id(1);
-    if (m >= ne01) return;
-
     int num_blocks = ne00 >> 5;
+
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+    __local float lx[256];
 
     const uint4 magic     = (uint4)(0x4B000000u);
     const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
     const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
     const uint4 mask0f    = (uint4)(0x0Fu);
 
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-    int b2_end = num_blocks & ~1;
+    float sum = 0.0f;
 
-    for (int b = 0; b < b2_end; b += 2) {
-        int2 scoord = (int2)(m, b >> 1);
-        float2 d2 = (which == 0)
-            ? read_imagef(scales_img0, q4_sampler, scoord).xy
-            : read_imagef(scales_img1, q4_sampler, scoord).xy;
+    for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+        int x_idx = (b_base << 5) + lid;
+        lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
 
-        if (which == 0) {
-            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
-        } else {
-            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
+        if (m < ne01) {
+            int blocks_in_tile = min(8, num_blocks - b_base);
+            for (int s = 0; s < blocks_in_tile; s++) {
+                int b = b_base + s;
+                size_t s_idx = (size_t)b * (size_t)ne01 + (size_t)m;
+                if (which == 0) {
+                    float d = fast_f16_to_f32(scales_buf0[s_idx]);
+                    Q4_0_BLOCK_LDS(quants_img0, (int2)(m, b), lx + (s << 5), d, sum);
+                } else {
+                    float d = fast_f16_to_f32(scales_buf1[s_idx]);
+                    Q4_0_BLOCK_LDS(quants_img1, (int2)(m, b), lx + (s << 5), d, sum);
+                }
+            }
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (b2_end < num_blocks) {
-        int2 scoord = (int2)(m, b2_end >> 1);
-        float d = (which == 0)
-            ? read_imagef(scales_img0, q4_sampler, scoord).x
-            : read_imagef(scales_img1, q4_sampler, scoord).x;
-        if (which == 0) {
-            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
-        } else {
-            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
-        }
+    if (m < ne01) {
+        __global float * restrict dst_ptr = (which == 0)
+            ? (__global float * restrict)(dst0_base + dst0_off)
+            : (__global float * restrict)(dst1_base + dst1_off);
+        dst_ptr[m] = sum;
     }
-
-    __global float * restrict dst_ptr = (which == 0)
-        ? (__global float * restrict)(dst0_base + dst0_off)
-        : (__global float * restrict)(dst1_base + dst1_off);
-    dst_ptr[m] = sum0 + sum1;
 }
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_triple(
-    __read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
-    __read_only image2d_t scales_img1, __read_only image2d_t quants_img1,
-    __read_only image2d_t scales_img2, __read_only image2d_t quants_img2,
+    __global const ushort * restrict scales_buf0, __read_only image2d_t quants_img0,
+    __global const ushort * restrict scales_buf1, __read_only image2d_t quants_img1,
+    __global const ushort * restrict scales_buf2, __read_only image2d_t quants_img2,
     __global const uchar * restrict src1_base, ulong src1_off,
     __global       uchar * restrict dst0_base, ulong dst0_off,
     __global       uchar * restrict dst1_base, ulong dst1_off,
@@ -654,110 +718,103 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_triple(
     int ne00, int ne01_0, int ne01_1, int ne01_2)
 {
     int gid = get_global_id(0);
+    int lid = get_local_id(0);
     int total_rows = ne01_0 + ne01_1 + ne01_2;
-    if (gid >= total_rows) return;
 
-    int which, m;
-    if (gid < ne01_0) {
-        which = 0; m = gid;
-    } else if (gid < ne01_0 + ne01_1) {
-        which = 1; m = gid - ne01_0;
-    } else {
-        which = 2; m = gid - (ne01_0 + ne01_1);
+    int which = 0, m = 0, stride_m = ne01_0;
+    if (gid < total_rows) {
+        if (gid < ne01_0) {
+            which = 0; m = gid; stride_m = ne01_0;
+        } else if (gid < ne01_0 + ne01_1) {
+            which = 1; m = gid - ne01_0; stride_m = ne01_1;
+        } else {
+            which = 2; m = gid - (ne01_0 + ne01_1); stride_m = ne01_2;
+        }
     }
 
     int num_blocks = ne00 >> 5;
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+    __local float lx[256];
 
     const uint4 magic     = (uint4)(0x4B000000u);
     const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
     const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
     const uint4 mask0f    = (uint4)(0x0Fu);
 
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-    int b2_end = num_blocks & ~1;
+    float sum = 0.0f;
 
-    for (int b = 0; b < b2_end; b += 2) {
-        int2 scoord = (int2)(m, b >> 1);
-        float2 d2 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).xy
-                  : (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).xy
-                                 : read_imagef(scales_img2, q4_sampler, scoord).xy;
-
-        if (which == 0) {
-            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
-        } else if (which == 1) {
-            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
-        } else {
-            Q4_0_BLOCK_2W(quants_img2, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-            Q4_0_BLOCK_2W(quants_img2, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
-        }
-    }
-
-    if (b2_end < num_blocks) {
-        int2 scoord = (int2)(m, b2_end >> 1);
-        float d = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).x
-                : (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).x
-                               : read_imagef(scales_img2, q4_sampler, scoord).x;
-        if (which == 0) {
-            Q4_0_BLOCK_2W(quants_img0, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
-        } else if (which == 1) {
-            Q4_0_BLOCK_2W(quants_img1, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
-        } else {
-            Q4_0_BLOCK_2W(quants_img2, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sum0);
-        }
-    }
-
-    __global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
-                                      : (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
-                                                     : (__global float * restrict)(dst2_base + dst2_off);
-    dst_ptr[m] = sum0 + sum1;
+for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+int x_idx = (b_base << 5) + lid;
+lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+barrier(CLK_LOCAL_MEM_FENCE);
+if (gid < total_rows) {
+int blocks_in_tile = min(8, num_blocks - b_base);
+for (int s = 0; s < blocks_in_tile; s++) {
+int b = b_base + s;
+size_t s_idx = (size_t)b * (size_t)stride_m + (size_t)m;
+if (which == 0) {
+float d = fast_f16_to_f32(scales_buf0[s_idx]);
+Q4_0_BLOCK_LDS(quants_img0, (int2)(m, b), lx + (s << 5), d, sum);
+} else if (which == 1) {
+float d = fast_f16_to_f32(scales_buf1[s_idx]);
+Q4_0_BLOCK_LDS(quants_img1, (int2)(m, b), lx + (s << 5), d, sum);
+} else {
+float d = fast_f16_to_f32(scales_buf2[s_idx]);
+Q4_0_BLOCK_LDS(quants_img2, (int2)(m, b), lx + (s << 5), d, sum);
 }
-
+}
+}
+barrier(CLK_LOCAL_MEM_FENCE);
+}
+if (gid < total_rows) {
+__global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
+: (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
+: (__global float * restrict)(dst2_base + dst2_off);
+dst_ptr[m] = sum;
+}
+}
 __kernel void mul_mat_q4_0_f32_gemv_tex_glu(
-    __read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
-    __read_only image2d_t scales_up,   __read_only image2d_t quants_up,
-    __global const uchar * restrict src1_base, ulong src1_off,
-    __global       uchar * restrict dst_base,  ulong dst_off,
-    int ne00, int ne01, int glu_op)
+__global const ushort * restrict scales_gate, __read_only image2d_t quants_gate,
+__global const ushort * restrict scales_up,   __read_only image2d_t quants_up,
+__global const uchar * restrict src1_base, ulong src1_off,
+__global       uchar * restrict dst_base,  ulong dst_off,
+int ne00, int ne01, int glu_op)
 {
-    int m = get_global_id(0);
-    if (m >= ne01) return;
-
-    int num_blocks = ne00 >> 5;
-    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
-
-    const uint4 magic     = (uint4)(0x4B000000u);
-    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
-    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
-    const uint4 mask0f    = (uint4)(0x0Fu);
-    int b2_end = num_blocks & ~1;
-
-    float sg0 = 0.0f, sg1 = 0.0f;
-    for (int b = 0; b < b2_end; b += 2) {
-
-float2 d2 = read_imagef(scales_gate, q4_sampler, (int2)(m, b >> 1)).xy;
-Q4_0_BLOCK_2W(quants_gate, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, sg0);
-Q4_0_BLOCK_2W(quants_gate, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, sg1);
+int m   = get_global_id(0);
+int lid = get_local_id(0);
+int num_blocks = ne00 >> 5;
+__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+__local float lx[256];
+const uint4 magic     = (uint4)(0x4B000000u);
+const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+const uint4 mask0f    = (uint4)(0x0Fu);
+float sum_gate = 0.0f;
+float sum_up   = 0.0f;
+// Single-pass loop: load x_ptr into LDS once and reuse for both gate and up!
+for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+int x_idx = (b_base << 5) + lid;
+lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+barrier(CLK_LOCAL_MEM_FENCE);
+if (m < ne01) {
+int blocks_in_tile = min(8, num_blocks - b_base);
+for (int s = 0; s < blocks_in_tile; s++) {
+int b = b_base + s;
+size_t s_idx = (size_t)b * (size_t)ne01 + (size_t)m;
+__local const float * lxb = lx + (s << 5);
+{
+float dg = fast_f16_to_f32(scales_gate[s_idx]);
+Q4_0_BLOCK_LDS(quants_gate, (int2)(m, b), lxb, dg, sum_gate);
 }
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_gate, q4_sampler, (int2)(m, b2_end >> 1)).x;
-Q4_0_BLOCK_2W(quants_gate, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, sg0);
+{
+float du = fast_f16_to_f32(scales_up[s_idx]);
+Q4_0_BLOCK_LDS(quants_up, (int2)(m, b), lxb, du, sum_up);
 }
-float sum_gate = sg0 + sg1;
-float su0 = 0.0f, su1 = 0.0f;
-for (int b = 0; b < b2_end; b += 2) {
-float2 d2 = read_imagef(scales_up, q4_sampler, (int2)(m, b >> 1)).xy;
-Q4_0_BLOCK_2W(quants_up, (int2)(m, b + 0), x_ptr + ((b + 0) << 5), d2.x, su0);
-Q4_0_BLOCK_2W(quants_up, (int2)(m, b + 1), x_ptr + ((b + 1) << 5), d2.y, su1);
 }
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_up, q4_sampler, (int2)(m, b2_end >> 1)).x;
-Q4_0_BLOCK_2W(quants_up, (int2)(m, b2_end), x_ptr + (b2_end << 5), d, su0);
 }
-float sum_up = su0 + su1;
+barrier(CLK_LOCAL_MEM_FENCE);
+}
+if (m < ne01) {
 float act;
 if (glu_op == 2) {
 act = sum_gate / (1.0f + exp(-sum_gate));
@@ -772,8 +829,9 @@ act = 0.5f * sum_gate * (1.0f + tanh(inner));
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
 dst_ptr[m] = act * sum_up;
 }
+}
 __kernel void mul_mat_q4_0_f32_gemm_tex(
-__read_only image2d_t scales_img,
+__global const ushort * restrict scales_buf,
 __read_only image2d_t quants_img,
 __global const uchar * restrict src1_base, ulong src1_off,
 __global       uchar * restrict dst_base,  ulong dst_off,
@@ -790,63 +848,115 @@ int i12 = z % ne12;
 int i13 = z / ne12;
 int i02 = i12 / r2;
 int num_blocks = ne00 >> 5;
-int num_b2     = (num_blocks + 1) >> 1;
 int y_base     = i02 * num_blocks;
-int sy_base    = i02 * num_b2;
-__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+__global const ushort * restrict s_slice = scales_buf + (size_t)i02 * (size_t)num_blocks * (size_t)ne01;
+__global const float  * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 const uint4 magic     = (uint4)(0x4B000000u);
 const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
 const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
 const uint4 mask0f    = (uint4)(0x0Fu);
-float sum0 = 0.0f;
-float sum1 = 0.0f;
-int b2_end = num_blocks & ~1;
-for (int b = 0; b < b2_end; b += 2) {
-float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b >> 1))).xy;
-Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 0), x_ptr + ((b + 0) << 5), d2.x, sum0);
-Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b + 1), x_ptr + ((b + 1) << 5), d2.y, sum1);
-}
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + (b2_end >> 1))).x;
-Q4_0_BLOCK_2W(quants_img, (int2)(m, y_base + b2_end), x_ptr + (b2_end << 5), d, sum0);
+float sum = 0.0f;
+for (int b = 0; b < num_blocks; b++) {
+float d = fast_f16_to_f32(s_slice[(size_t)b * (size_t)ne01 + (size_t)m]);
+Q4_0_BLOCK_GLOB(quants_img, (int2)(m, y_base + b), x_ptr + (b << 5), d, sum);
 }
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-dst_ptr[m] = sum0 + sum1;
+dst_ptr[m] = sum;
 }
-#undef Q4_0_BLOCK_2W
+#undef Q4_0_BLOCK_LDS
+#undef Q4_0_BLOCK_GLOB
 // ============================================================================
-// Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Paths (CL_RG Scales + 2-Batch)
+// Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Paths (VTX Scales + LDS)
 // ============================================================================
+#define Q8_0_BLOCK_LDS(q_img, b_idx, y_row, xb_ptr, scale_val, sum_acc) do { \
+int tx = (b_idx) << 3;                                                       \
+float4 acc = (float4)(0.0f);                                                 \
+{                                                                            \
+float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 0, (y_row)));       \
+float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 1, (y_row)));       \
+float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 2, (y_row)));       \
+float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 3, (y_row)));       \
+acc = fma(q0, vload4(0, (xb_ptr)), acc);                                     \
+acc = fma(q1, vload4(1, (xb_ptr)), acc);                                     \
+acc = fma(q2, vload4(2, (xb_ptr)), acc);                                     \
+acc = fma(q3, vload4(3, (xb_ptr)), acc);                                     \
+}                                                                            \
+{                                                                            \
+float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 4, (y_row)));       \
+float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 5, (y_row)));       \
+float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 6, (y_row)));       \
+float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 7, (y_row)));       \
+acc = fma(q0, vload4(4, (xb_ptr)), acc);                                     \
+acc = fma(q1, vload4(5, (xb_ptr)), acc);                                     \
+acc = fma(q2, vload4(6, (xb_ptr)), acc);                                     \
+acc = fma(q3, vload4(7, (xb_ptr)), acc);                                     \
+}                                                                            \
+(sum_acc) = fma((scale_val), (acc.x + acc.y) + (acc.z + acc.w), (sum_acc));  \
+} while (0)
 
-#define Q8_0_BLOCK_2W(q_img, b_idx, y_row, x_base, scale_val, sum_acc) do { \
-int tx = (b_idx) << 3;                                                      \
-__global const float * restrict xb = (x_base) + ((b_idx) << 5);             \
-float4 acc = (float4)(0.0f);                                                \
-{                                                                           \
-float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 0, (y_row)));      \
-float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 1, (y_row)));      \
-float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 2, (y_row)));      \
-float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 3, (y_row)));      \
-acc = fma(q0, vload4(0, xb), acc);                                          \
-acc = fma(q1, vload4(1, xb), acc);                                          \
-acc = fma(q2, vload4(2, xb), acc);                                          \
-acc = fma(q3, vload4(3, xb), acc);                                          \
-}                                                                           \
-{                                                                           \
-float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 4, (y_row)));      \
-float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 5, (y_row)));      \
-float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 6, (y_row)));      \
-float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 7, (y_row)));      \
-acc = fma(q0, vload4(4, xb), acc);                                          \
-acc = fma(q1, vload4(5, xb), acc);                                          \
-acc = fma(q2, vload4(6, xb), acc);                                          \
-acc = fma(q3, vload4(7, xb), acc);                                          \
-}                                                                           \
-(sum_acc) = fma((scale_val), (acc.x + acc.y) + (acc.z + acc.w), (sum_acc)); \
+#define Q8_0_BLOCK_GLOB(q_img, b_idx, y_row, xb_ptr, scale_val, sum_acc) do { \
+int tx = (b_idx) << 3;                                                        \
+float4 acc = (float4)(0.0f);                                                  \
+{                                                                             \
+float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 0, (y_row)));        \
+float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 1, (y_row)));        \
+float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 2, (y_row)));        \
+float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 3, (y_row)));        \
+acc = fma(q0, vload4(0, (xb_ptr)), acc);                                      \
+acc = fma(q1, vload4(1, (xb_ptr)), acc);                                      \
+acc = fma(q2, vload4(2, (xb_ptr)), acc);                                      \
+acc = fma(q3, vload4(3, (xb_ptr)), acc);                                      \
+}                                                                             \
+{                                                                             \
+float4 q0 = read_imagef((q_img), q4_sampler, (int2)(tx + 4, (y_row)));        \
+float4 q1 = read_imagef((q_img), q4_sampler, (int2)(tx + 5, (y_row)));        \
+float4 q2 = read_imagef((q_img), q4_sampler, (int2)(tx + 6, (y_row)));        \
+float4 q3 = read_imagef((q_img), q4_sampler, (int2)(tx + 7, (y_row)));        \
+acc = fma(q0, vload4(4, (xb_ptr)), acc);                                      \
+acc = fma(q1, vload4(5, (xb_ptr)), acc);                                      \
+acc = fma(q2, vload4(6, (xb_ptr)), acc);                                      \
+acc = fma(q3, vload4(7, (xb_ptr)), acc);                                      \
+}                                                                             \
+(sum_acc) = fma((scale_val), (acc.x + acc.y) + (acc.z + acc.w), (sum_acc));   \
 } while (0)
 
 __kernel void mul_mat_q8_0_f32_gemv_tex(
-__read_only image2d_t scales_img,
+__global const float * restrict scales_buf,
+__read_only image2d_t quants_img,
+__global const uchar * restrict src1_base, ulong src1_off,
+__global       uchar * restrict dst_base,  ulong dst_off,
+int ne00, int ne01,
+ulong nb12, ulong nb13,
+ulong nb2,  ulong nb3,
+int r2, int r3)
+{
+int m   = get_global_id(0);
+int lid = get_local_id(0);
+int num_blocks = ne00 >> 5;
+__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+__local float lx[256];
+float sum = 0.0f;
+for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+int x_idx = (b_base << 5) + lid;
+lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+barrier(CLK_LOCAL_MEM_FENCE);
+if (m < ne01) {
+int blocks_in_tile = min(8, num_blocks - b_base);
+for (int s = 0; s < blocks_in_tile; s++) {
+int b = b_base + s;
+float d = scales_buf[(size_t)b * (size_t)ne01 + (size_t)m];
+Q8_0_BLOCK_LDS(quants_img, b, m, lx + (s << 5), d, sum);
+}
+}
+barrier(CLK_LOCAL_MEM_FENCE);
+}
+if (m < ne01) {
+__global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
+dst_ptr[m] = sum;
+}
+}
+__kernel void mul_mat_q8_0_f32_gemv_tex_direct(
+__global const float * restrict scales_buf,
 __read_only image2d_t quants_img,
 __global const uchar * restrict src1_base, ulong src1_off,
 __global       uchar * restrict dst_base,  ulong dst_off,
@@ -862,26 +972,21 @@ if (m >= ne01) return;
 int i02 = i12 / r2;
 int num_blocks = ne00 >> 5;
 int y = i02 * ne01 + m;
-__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
-float sum0 = 0.0f;
-float sum1 = 0.0f;
-int b2_end = num_blocks & ~1;
-for (int b = 0; b < b2_end; b += 2) {
-float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(b >> 1, y)).xy;
-Q8_0_BLOCK_2W(quants_img, b + 0, y, x_ptr, d2.x, sum0);
-Q8_0_BLOCK_2W(quants_img, b + 1, y, x_ptr, d2.y, sum1);
-}
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_img, q4_sampler, (int2)(b2_end >> 1, y)).x;
-Q8_0_BLOCK_2W(quants_img, b2_end, y, x_ptr, d, sum0);
+__global const float * restrict s_slice = scales_buf + (size_t)i02 * (size_t)num_blocks * (size_t)ne01;
+__global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+float sum = 0.0f;
+for (int b = 0; b < num_blocks; b++) {
+float d = s_slice[(size_t)b * (size_t)ne01 + (size_t)m];
+Q8_0_BLOCK_GLOB(quants_img, b, y, x_ptr + (b << 5), d, sum);
 }
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-dst_ptr[m] = sum0 + sum1;
+dst_ptr[m] = sum;
 }
 __kernel void mul_mat_q8_0_f32_gemv_tex_triple(
-__read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
-__read_only image2d_t scales_img1, __read_only image2d_t quants_img1,
-__read_only image2d_t scales_img2, __read_only image2d_t quants_img2,
+__global const float * restrict scales_buf0, __read_only image2d_t quants_img0,
+__global const float * restrict scales_buf1, __read_only image2d_t quants_img1,
+__global const float * restrict scales_buf2, __read_only
+image2d_t quants_img2,
 __global const uchar * restrict src1_base, ulong src1_off,
 __global       uchar * restrict dst0_base, ulong dst0_off,
 __global       uchar * restrict dst1_base, ulong dst1_off,
@@ -889,89 +994,90 @@ __global       uchar * restrict dst2_base, ulong dst2_off,
 int ne00, int ne01_0, int ne01_1, int ne01_2)
 {
 int gid = get_global_id(0);
+int lid = get_local_id(0);
 int total_rows = ne01_0 + ne01_1 + ne01_2;
-if (gid >= total_rows) return;
-int which, m;
+int which = 0, m = 0, stride_m = ne01_0;
+if (gid < total_rows) {
 if (gid < ne01_0) {
-which = 0; m = gid;
+which = 0; m = gid; stride_m = ne01_0;
 } else if (gid < ne01_0 + ne01_1) {
-which = 1; m = gid - ne01_0;
+which = 1; m = gid - ne01_0; stride_m = ne01_1;
 } else {
-which = 2; m = gid - (ne01_0 + ne01_1);
+which = 2; m = gid - (ne01_0 + ne01_1); stride_m = ne01_2;
+}
 }
 int num_blocks = ne00 >> 5;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
-float sum0 = 0.0f;
-float sum1 = 0.0f;
-int b2_end = num_blocks & ~1;
-for (int b = 0; b < b2_end; b += 2) {
-int2 scoord = (int2)(b >> 1, m);
-float2 d2 = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).xy
-: (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).xy
-: read_imagef(scales_img2, q4_sampler, scoord).xy;
+__local float lx[256];
+float sum = 0.0f;
+for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+int x_idx = (b_base << 5) + lid;
+lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+barrier(CLK_LOCAL_MEM_FENCE);
+if (gid < total_rows) {
+int blocks_in_tile = min(8, num_blocks - b_base);
+for (int s = 0; s < blocks_in_tile; s++) {
+int b = b_base + s;
+size_t s_idx = (size_t)b * (size_t)stride_m + (size_t)m;
 if (which == 0) {
-Q8_0_BLOCK_2W(quants_img0, b + 0, m, x_ptr, d2.x, sum0);
-Q8_0_BLOCK_2W(quants_img0, b + 1, m, x_ptr, d2.y, sum1);
+float d = scales_buf0[s_idx];
+Q8_0_BLOCK_LDS(quants_img0, b, m, lx + (s << 5), d, sum);
 } else if (which == 1) {
-Q8_0_BLOCK_2W(quants_img1, b + 0, m, x_ptr, d2.x, sum0);
-Q8_0_BLOCK_2W(quants_img1, b + 1, m, x_ptr, d2.y, sum1);
+float d = scales_buf1[s_idx];
+Q8_0_BLOCK_LDS(quants_img1, b, m, lx + (s << 5), d, sum);
 } else {
-Q8_0_BLOCK_2W(quants_img2, b + 0, m, x_ptr, d2.x, sum0);
-Q8_0_BLOCK_2W(quants_img2, b + 1, m, x_ptr, d2.y, sum1);
+float d = scales_buf2[s_idx];
+Q8_0_BLOCK_LDS(quants_img2, b, m, lx + (s << 5), d, sum);
 }
 }
-if (b2_end < num_blocks) {
-int2 scoord = (int2)(b2_end >> 1, m);
-float d = (which == 0) ? read_imagef(scales_img0, q4_sampler, scoord).x
-: (which == 1) ? read_imagef(scales_img1, q4_sampler, scoord).x
-: read_imagef(scales_img2, q4_sampler, scoord).x;
-if (which == 0) {
-Q8_0_BLOCK_2W(quants_img0, b2_end, m, x_ptr, d, sum0);
-} else if (which == 1) {
-Q8_0_BLOCK_2W(quants_img1, b2_end, m, x_ptr, d, sum0);
-} else {
-Q8_0_BLOCK_2W(quants_img2, b2_end, m, x_ptr, d, sum0);
 }
+barrier(CLK_LOCAL_MEM_FENCE);
 }
+if (gid < total_rows) {
 __global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(dst0_base + dst0_off)
 : (which == 1) ? (__global float * restrict)(dst1_base + dst1_off)
 : (__global float * restrict)(dst2_base + dst2_off);
-dst_ptr[m] = sum0 + sum1;
+dst_ptr[m] = sum;
+}
 }
 __kernel void mul_mat_q8_0_f32_gemv_tex_glu(
-__read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
-__read_only image2d_t scales_up,   __read_only image2d_t quants_up,
+__global const float * restrict scales_gate, __read_only image2d_t quants_gate,
+__global const float * restrict scales_up,   __read_only image2d_t quants_up,
 __global const uchar * restrict src1_base, ulong src1_off,
 __global       uchar * restrict dst_base,  ulong dst_off,
 int ne00, int ne01, int glu_op)
 {
-int m = get_global_id(0);
-if (m >= ne01) return;
+int m   = get_global_id(0);
+int lid = get_local_id(0);
 int num_blocks = ne00 >> 5;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
-int b2_end = num_blocks & ~1;
-float sg0 = 0.0f, sg1 = 0.0f;
-for (int b = 0; b < b2_end; b += 2) {
-float2 d2 = read_imagef(scales_gate, q4_sampler, (int2)(b >> 1, m)).xy;
-Q8_0_BLOCK_2W(quants_gate, b + 0, m, x_ptr, d2.x, sg0);
-Q8_0_BLOCK_2W(quants_gate, b + 1, m, x_ptr, d2.y, sg1);
+__local float lx[256];
+float sum_gate = 0.0f;
+float sum_up   = 0.0f;
+// Single-pass loop: load x_ptr into LDS once and reuse for both gate and up!
+for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+int x_idx = (b_base << 5) + lid;
+lx[lid] = (x_idx < ne00) ? x_ptr[x_idx] : 0.0f;
+barrier(CLK_LOCAL_MEM_FENCE);
+if (m < ne01) {
+int blocks_in_tile = min(8, num_blocks - b_base);
+for (int s = 0; s < blocks_in_tile; s++) {
+int b = b_base + s;
+size_t s_idx = (size_t)b * (size_t)ne01 + (size_t)m;
+__local const float * lxb = lx + (s << 5);
+{
+float dg = scales_gate[s_idx];
+Q8_0_BLOCK_LDS(quants_gate, b, m, lxb, dg, sum_gate);
 }
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_gate, q4_sampler, (int2)(b2_end >> 1, m)).x;
-Q8_0_BLOCK_2W(quants_gate, b2_end, m, x_ptr, d, sg0);
+{
+float du = scales_up[s_idx];
+Q8_0_BLOCK_LDS(quants_up, b, m, lxb, du, sum_up);
 }
-float sum_gate = sg0 + sg1;
-float su0 = 0.0f, su1 = 0.0f;
-for (int b = 0; b < b2_end; b += 2) {
-float2 d2 = read_imagef(scales_up, q4_sampler, (int2)(b >> 1, m)).xy;
-Q8_0_BLOCK_2W(quants_up, b + 0, m, x_ptr, d2.x, su0);
-Q8_0_BLOCK_2W(quants_up, b + 1, m, x_ptr, d2.y, su1);
 }
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_up, q4_sampler, (int2)(b2_end >> 1, m)).x;
-Q8_0_BLOCK_2W(quants_up, b2_end, m, x_ptr, d, su0);
 }
-float sum_up = su0 + su1;
+barrier(CLK_LOCAL_MEM_FENCE);
+}
+if (m < ne01) {
 float act;
 if (glu_op == 2) {
 act = sum_gate / (1.0f + exp(-sum_gate));
@@ -986,8 +1092,9 @@ act = 0.5f * sum_gate * (1.0f + tanh(inner));
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
 dst_ptr[m] = act * sum_up;
 }
+}
 __kernel void mul_mat_q8_0_f32_gemm_tex(
-__read_only image2d_t scales_img,
+__global const float * restrict scales_buf,
 __read_only image2d_t quants_img,
 __global const uchar * restrict src1_base, ulong src1_off,
 __global       uchar * restrict dst_base,  ulong dst_off,
@@ -1005,23 +1112,19 @@ int i13 = z / ne12;
 int i02 = i12 / r2;
 int num_blocks = ne00 >> 5;
 int y = i02 * ne01 + m;
-__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
-float sum0 = 0.0f;
-float sum1 = 0.0f;
-int b2_end = num_blocks & ~1;
-for (int b = 0; b < b2_end; b += 2) {
-float2 d2 = read_imagef(scales_img, q4_sampler, (int2)(b >> 1, y)).xy;
-Q8_0_BLOCK_2W(quants_img, b + 0, y, x_ptr, d2.x, sum0);
-Q8_0_BLOCK_2W(quants_img, b + 1, y, x_ptr, d2.y, sum1);
-}
-if (b2_end < num_blocks) {
-float d = read_imagef(scales_img, q4_sampler, (int2)(b2_end >> 1, y)).x;
-Q8_0_BLOCK_2W(quants_img, b2_end, y, x_ptr, d, sum0);
+__global const float * restrict s_slice = scales_buf + (size_t)i02 * (size_t)num_blocks * (size_t)ne01;
+__global const float * restrict x_ptr   = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+float sum = 0.0f;
+for (int b = 0; b < num_blocks; b++) {
+float d = s_slice[(size_t)b * (size_t)ne01 + (size_t)m];
+Q8_0_BLOCK_GLOB(quants_img, b, y, x_ptr + (b << 5), d, sum);
 }
 __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-dst_ptr[m] = sum0 + sum1;
+dst_ptr[m] = sum;
 }
-#undef Q8_0_BLOCK_2W
+#undef Q8_0_BLOCK_LDS
+#undef Q8_0_BLOCK_GLOB
+
 
 
 

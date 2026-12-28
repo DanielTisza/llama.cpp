@@ -65,7 +65,10 @@ struct ggml_opencl_legacy_state {
 	cl_kernel 		k_q8_0_gemm_tex        = nullptr;
 	cl_kernel 		k_q8_0_gemv_tex_triple = nullptr;
 	cl_kernel 		k_q8_0_gemv_tex_glu    = nullptr;
-	
+	cl_kernel 		k_q4_0_gemv_tex_direct = nullptr;
+	cl_kernel 		k_q8_0_gemv_tex_direct = nullptr;
+
+
     std::string      device_name = "OpenCL-Legacy-GPU";
     size_t           vram_total  = 0;
 	size_t			max_alloc_size = 512 * 1024 * 1024;
@@ -159,6 +162,8 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q8_0_gemm_tex        = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemm_tex",        &err); CL_CHECK(err);
 			state.k_q8_0_gemv_tex_triple = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_triple", &err); CL_CHECK(err);
 			state.k_q8_0_gemv_tex_glu    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_glu",    &err); CL_CHECK(err);
+			state.k_q4_0_gemv_tex_direct = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_direct", &err); CL_CHECK(err);
+			state.k_q8_0_gemv_tex_direct = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_direct", &err); CL_CHECK(err);
 
 
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
@@ -206,21 +211,23 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 // 2. VRAM Buffer Interface (Pins Gemma 3 1B Q4_0 Weights in GPU VRAM)
 // ============================================================================
 
-struct ocl_q4_0_tex_entry {
-    cl_mem scales_img = nullptr;
-    cl_mem quants_img = nullptr;
+
+
+struct ocl_tex_entry {
+    cl_mem scales_buf = nullptr; // Block-major linear buffer [i02][num_blocks][ne01]
+    cl_mem quants_img = nullptr; // 2D hardware-cached texture
 };
 
 struct ggml_backend_ocl_buffer_context {
     cl_mem mem;
     size_t size;
-    std::unordered_map<size_t, ocl_q4_0_tex_entry> tex_map;
+    std::unordered_map<size_t, ocl_tex_entry> tex_map;
 };
 
 static void ggml_backend_ocl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_ocl_buffer_context *)buffer->context;
     for (auto & kv : ctx->tex_map) {
-        if (kv.second.scales_img) clReleaseMemObject(kv.second.scales_img);
+        if (kv.second.scales_buf) clReleaseMemObject(kv.second.scales_buf);
         if (kv.second.quants_img) clReleaseMemObject(kv.second.quants_img);
     }
     if (ctx->mem) {
@@ -228,6 +235,7 @@ static void ggml_backend_ocl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     }
     delete ctx;
 }
+
 
 
 
@@ -318,13 +326,13 @@ static void ggml_backend_ocl_buffer_set_tensor(
 
 
 
-				// Q4_0: Create 2D textures with 2x CL_RG scale packing (~24 VGPRs -> full 8-wavefront occupancy!)
-                size_t tex_w   = (size_t)ne01;
-                size_t tex_h   = (size_t)num_blocks * (size_t)ne02;
-                size_t num_b2  = (size_t)((num_blocks + 1) >> 1);
-                size_t s_tex_h = num_b2 * (size_t)ne02;
+
+                // Q4_0: Block-major ushort scales buffer (VTX/L1) + 2D uint4 quants texture (TEX L1)
+                size_t tex_w = (size_t)ne01;
+                size_t tex_h = (size_t)num_blocks * (size_t)ne02;
                 if (tex_w <= 16384 && tex_h <= 16384) {
-                    std::vector<uint16_t> tex_scales(tex_w * s_tex_h * 2, 0);
+                    size_t total_blocks_all = (size_t)ne02 * (size_t)num_blocks * tex_w;
+                    std::vector<uint16_t> buf_scales(total_blocks_all);
                     std::vector<uint8_t>  tex_quants(tex_w * tex_h * 16);
 
                     for (int i02 = 0; i02 < ne02; i02++) {
@@ -332,60 +340,41 @@ static void ggml_backend_ocl_buffer_set_tensor(
                         const uint16_t * s_scales  = (const uint16_t *)src_slice;
                         const uint8_t  * s_quants  = src_slice + q_off;
 
-                        // Pack 2 consecutive block scales (b, b+1) into one CL_RG texel at (m, i02*num_b2 + (b>>1))
-                        for (int b = 0; b < num_blocks; b++) {
-                            size_t sy   = (size_t)i02 * num_b2 + (size_t)(b >> 1);
-                            size_t chan = (size_t)(b & 1);
-                            const uint16_t * src_row = s_scales + (size_t)b * tex_w;
-                            uint16_t       * dst_row = tex_scales.data() + sy * tex_w * 2;
-                            for (size_t m = 0; m < tex_w; m++) {
-                                dst_row[m * 2 + chan] = src_row[m];
-                            }
-                        }
-
                         size_t row_off = (size_t)i02 * (size_t)num_blocks * tex_w;
+                        std::memcpy(buf_scales.data() + row_off, s_scales, (size_t)num_blocks * tex_w * sizeof(uint16_t));
                         std::memcpy(tex_quants.data() + row_off * 16, s_quants, (size_t)num_blocks * tex_w * 16);
                     }
 
-                    cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
-                    cl_image_format fmt_scales = { CL_RG,   CL_HALF_FLOAT };
+                    cl_int buf_err = CL_SUCCESS, img_err = CL_SUCCESS;
                     cl_image_format fmt_quants = { CL_RGBA, CL_UNSIGNED_INT32 };
-
-
-
-                    cl_image_desc desc_s = {};
-                    desc_s.image_type   = CL_MEM_OBJECT_IMAGE2D;
-                    desc_s.image_width  = tex_w;
-                    desc_s.image_height = s_tex_h;
-
                     cl_image_desc desc_q = {};
                     desc_q.image_type   = CL_MEM_OBJECT_IMAGE2D;
                     desc_q.image_width  = tex_w;
                     desc_q.image_height = tex_h;
 
-                    cl_mem s_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_scales, &desc_s, tex_scales.data(), &img_err1);
-                    cl_mem q_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_quants, &desc_q, tex_quants.data(), &img_err2);
+                    cl_mem s_buf = clCreateBuffer(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                                  buf_scales.size() * sizeof(uint16_t), buf_scales.data(), &buf_err);
+                    cl_mem q_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                                 &fmt_quants, &desc_q, tex_quants.data(), &img_err);
 
-
-
-                    if (img_err1 == CL_SUCCESS && img_err2 == CL_SUCCESS) {
+                    if (buf_err == CL_SUCCESS && img_err == CL_SUCCESS) {
                         auto it = ctx->tex_map.find(tensor_offset);
                         if (it != ctx->tex_map.end()) {
-                            if (it->second.scales_img) clReleaseMemObject(it->second.scales_img);
+                            if (it->second.scales_buf) clReleaseMemObject(it->second.scales_buf);
                             if (it->second.quants_img) clReleaseMemObject(it->second.quants_img);
                         }
-                        ctx->tex_map[tensor_offset] = { s_img, q_img };
+                        ctx->tex_map[tensor_offset] = { s_buf, q_img };
                         if (repacked_count <= 3) {
-                            fprintf(stderr, "[ocl-diag] uploaded texture2D (%zux%zu) for '%s'\n", tex_w, tex_h, tensor->name);
+                            fprintf(stderr, "[ocl-diag] uploaded Q4_0 scales_buf + texture2D (%zux%zu) for '%s'\n", tex_w, tex_h, tensor->name);
                         }
                         return;
                     } else {
-                        if (s_img) clReleaseMemObject(s_img);
+                        if (s_buf) clReleaseMemObject(s_buf);
                         if (q_img) clReleaseMemObject(q_img);
-                        fprintf(stderr, "[ocl-diag] WARNING: clCreateImage failed (%d, %d) on '%s', falling back to buffer\n",
-                                img_err1, img_err2, tensor->name);
                     }
                 }
+
+
 
                 CL_CHECK(clEnqueueWriteBuffer(ocl.queue, ctx->mem, CL_TRUE, tensor_offset, total_bytes, repacked.data(), 0, nullptr, nullptr));
                 return;
@@ -407,77 +396,74 @@ static void ggml_backend_ocl_buffer_set_tensor(
     }
 
 
-	// Q8_0: 2x CL_RG scale packing + CL_SNORM_INT8 hardware decode (~24 VGPRs -> full 8-wavefront occupancy!)
+
+
+	// Q8_0: Coalesced block-major float scales_buf (VTX/L1) + CL_SNORM_INT8 quants texture (TEX L1)
 	if (is_repackable_q8_0(tensor) && offset == 0 && size == ggml_nbytes(tensor)) {
 		const int ne00 = (int)tensor->ne[0];
 		const int ne01 = (int)tensor->ne[1];
 		const int ne02 = (int)tensor->ne[2];
 		const int num_blocks = ne00 >> 5;
 
-		size_t s_w   = (size_t)((num_blocks + 1) >> 1); // 2 scales per CL_RG texel!
 		size_t q_w   = (size_t)num_blocks * 8;
 		size_t tex_h = (size_t)ne01 * (size_t)ne02;
 
 		if (q_w <= 16384 && tex_h <= 16384) {
-			std::vector<float>   tex_scales(s_w * tex_h * 2, 0.0f);
+			std::vector<float>   buf_scales((size_t)ne02 * (size_t)num_blocks * (size_t)ne01);
 			std::vector<uint8_t> tex_quants(q_w * tex_h * 4);
 			const uint8_t * src_bytes = (const uint8_t *)data;
 
 			for (int i02 = 0; i02 < ne02; i02++) {
 				const uint8_t * src_slice = src_bytes + (size_t)i02 * tensor->nb[2];
+				float * dst_s_slice = buf_scales.data() + (size_t)i02 * (size_t)num_blocks * (size_t)ne01;
+
 				for (int m = 0; m < ne01; m++) {
 					const uint8_t * row = src_slice + (size_t)m * tensor->nb[1];
 					size_t y = (size_t)i02 * (size_t)ne01 + (size_t)m;
-					float   * dst_s = tex_scales.data() + y * s_w * 2;
 					uint8_t * dst_q = tex_quants.data() + y * q_w * 4;
 
 					for (int b = 0; b < num_blocks; b++) {
 						const uint8_t * blk = row + (size_t)b * 34;
 						uint16_t h_bits = 0;
 						std::memcpy(&h_bits, blk, 2);
-						// Pre-multiply scale by 127.0f to cancel CL_SNORM_INT8 (/127.0f) in hardware!
-						dst_s[b] = ggml_fp16_to_fp32(h_bits) * 127.0f;
+						// Block-major [b][m] for 64-thread coalesced VTX reads + *127.0f for CL_SNORM_INT8
+						dst_s_slice[(size_t)b * (size_t)ne01 + (size_t)m] = ggml_fp16_to_fp32(h_bits) * 127.0f;
 						std::memcpy(dst_q + (size_t)b * 32, blk + 2, 32);
 					}
 				}
 			}
 
-			cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
-			cl_image_format fmt_scales = { CL_RG,   CL_FLOAT };
+			cl_int buf_err = CL_SUCCESS, img_err = CL_SUCCESS;
 			cl_image_format fmt_quants = { CL_RGBA, CL_SNORM_INT8 };
-
-
-
-            cl_image_desc desc_s = {};
-            desc_s.image_type   = CL_MEM_OBJECT_IMAGE2D;
-            desc_s.image_width  = s_w;
-            desc_s.image_height = tex_h;
-
             cl_image_desc desc_q = {};
             desc_q.image_type   = CL_MEM_OBJECT_IMAGE2D;
             desc_q.image_width  = q_w;
             desc_q.image_height = tex_h;
 
-            cl_mem s_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_scales, &desc_s, tex_scales.data(), &img_err1);
-            cl_mem q_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt_quants, &desc_q, tex_quants.data(), &img_err2);
+            cl_mem s_buf = clCreateBuffer(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                          buf_scales.size() * sizeof(float), buf_scales.data(), &buf_err);
+            cl_mem q_img = clCreateImage(ocl.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                         &fmt_quants, &desc_q, tex_quants.data(), &img_err);
 
-            if (img_err1 == CL_SUCCESS && img_err2 == CL_SUCCESS) {
+            if (buf_err == CL_SUCCESS && img_err == CL_SUCCESS) {
                 auto it = ctx->tex_map.find(tensor_offset);
                 if (it != ctx->tex_map.end()) {
-                    if (it->second.scales_img) clReleaseMemObject(it->second.scales_img);
+                    if (it->second.scales_buf) clReleaseMemObject(it->second.scales_buf);
                     if (it->second.quants_img) clReleaseMemObject(it->second.quants_img);
                 }
-                ctx->tex_map[tensor_offset] = { s_img, q_img };
+                ctx->tex_map[tensor_offset] = { s_buf, q_img };
                 if (repacked_count < 3) {
-                    fprintf(stderr, "[ocl-diag] uploaded Q8_0 SNORM_INT8 texture2D (%zux%zu) for '%s'\n", q_w, tex_h, tensor->name);
+                    fprintf(stderr, "[ocl-diag] uploaded Q8_0 scales_buf + SNORM_INT8 texture2D (%zux%zu) for '%s'\n", q_w, tex_h, tensor->name);
                 }
                 repacked_count++;
                 return;
             }
-            if (s_img) clReleaseMemObject(s_img);
+            if (s_buf) clReleaseMemObject(s_buf);
             if (q_img) clReleaseMemObject(q_img);
         }
     }
+
+
 
 
     CL_CHECK(clEnqueueWriteBuffer(ocl.queue, ctx->mem, CL_TRUE, tensor_offset + offset, size, data, 0, nullptr, nullptr));
@@ -635,20 +621,24 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
     const bool is_f16  = (src0->type == GGML_TYPE_F16);
 
 
+
+
+
 	// ========================================================================
-    // 0a. Hardware Texture-Cached Q4_0 Fast Path (TeraScale 2 L1/L2 Tex Cache)
+    // 0a. Hardware Texture-Cached Q4_0 Fast Path (VTX Scales + TEX Quants + LDS)
     // ========================================================================
     if (is_q4_0 && src0->view_src == nullptr && src0->buffer != nullptr && is_repackable_q4_0(src0)) {
         auto * buf0_ctx = (ggml_backend_ocl_buffer_context *)src0->buffer->context;
         auto tex_it = buf0_ctx->tex_map.find((size_t)off0);
-        if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_img && tex_it->second.quants_img) {
-            cl_mem s_img = tex_it->second.scales_img;
+        if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_buf && tex_it->second.quants_img) {
+            cl_mem s_buf = tex_it->second.scales_buf;
             cl_mem q_img = tex_it->second.quants_img;
 
             if (ne11 == 1) {
-                cl_kernel kernel = ocl.k_q4_0_gemv_tex;
+                const bool use_lds = (ne12 == 1 && ne13 == 1);
+                cl_kernel kernel = use_lds ? ocl.k_q4_0_gemv_tex : ocl.k_q4_0_gemv_tex_direct;
                 int arg = 0;
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_buf));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
@@ -663,16 +653,19 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-
-				size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
-                CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
-
-
+                if (use_lds) {
+                    size_t local[3]  = { 256, 1, 1 };
+                    size_t global[3] = { (((size_t)ne01 + 255) / 256) * 256, 1, 1 };
+                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+                } else {
+                    size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+                }
                 return;
             } else {
                 cl_kernel kernel = ocl.k_q4_0_gemm_tex;
                 int arg = 0;
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_buf));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
@@ -699,19 +692,20 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
     }
 
 	// ========================================================================
-    // 0b. Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Path
+    // 0b. Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Path (VTX Scales + LDS)
     // ========================================================================
     if (is_q8_0 && src0->view_src == nullptr && src0->buffer != nullptr && is_repackable_q8_0(src0)) {
         auto * buf0_ctx = (ggml_backend_ocl_buffer_context *)src0->buffer->context;
         auto tex_it = buf0_ctx->tex_map.find((size_t)off0);
-        if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_img && tex_it->second.quants_img) {
-            cl_mem s_img = tex_it->second.scales_img;
+        if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_buf && tex_it->second.quants_img) {
+            cl_mem s_buf = tex_it->second.scales_buf;
             cl_mem q_img = tex_it->second.quants_img;
 
             if (ne11 == 1) {
-                cl_kernel kernel = ocl.k_q8_0_gemv_tex;
+                const bool use_lds = (ne12 == 1 && ne13 == 1);
+                cl_kernel kernel = use_lds ? ocl.k_q8_0_gemv_tex : ocl.k_q8_0_gemv_tex_direct;
                 int arg = 0;
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_buf));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
@@ -726,13 +720,19 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-                size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
-                CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+                if (use_lds) {
+                    size_t local[3]  = { 256, 1, 1 };
+                    size_t global[3] = { (((size_t)ne01 + 255) / 256) * 256, 1, 1 };
+                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+                } else {
+                    size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
+                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
+                }
                 return;
             } else {
                 cl_kernel kernel = ocl.k_q8_0_gemm_tex;
                 int arg = 0;
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_buf));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
@@ -1392,17 +1392,21 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 
     if (found_cnt == 0) return false;
 
+
+
     auto lookup_tex = [&](const struct ggml_tensor * w, cl_mem & s_out, cl_mem & q_out) -> bool {
         cl_mem mem_w = nullptr;
         cl_ulong off_w = 0;
         get_tensor_cl_mem(w, mem_w, off_w);
         auto * ctx = (ggml_backend_ocl_buffer_context *)w->buffer->context;
         auto it = ctx->tex_map.find((size_t)off_w);
-        if (it == ctx->tex_map.end() || !it->second.scales_img || !it->second.quants_img) return false;
-        s_out = it->second.scales_img;
+        if (it == ctx->tex_map.end() || !it->second.scales_buf || !it->second.quants_img) return false;
+        s_out = it->second.scales_buf;
         q_out = it->second.quants_img;
         return true;
     };
+
+
 
     cl_mem s0 = nullptr, q0 = nullptr, s1 = nullptr, q1 = nullptr;
     if (!lookup_tex(w0, s0, q0)) return false;
@@ -1451,8 +1455,12 @@ static bool try_fuse_multi_q4_0_gemv_tex(
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_1));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_2));
 
-            size_t global = (size_t)(ne01_0 + ne01_1 + ne01_2);
-            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+
+            size_t total_rows = (size_t)(ne01_0 + ne01_1 + ne01_2);
+            size_t local  = 256;
+            size_t global = ((total_rows + 255) / 256) * 256;
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr));
+
 
             skipped[found_idx[0]] = 1;
             skipped[found_idx[1]] = 1;
@@ -1502,8 +1510,12 @@ static bool try_fuse_multi_q4_0_gemv_tex(
                     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
                     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &glu_op));
 
-                    size_t global = (size_t)ne01;
-                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+
+                    size_t local  = 256;
+                    size_t global = (((size_t)ne01 + 255) / 256) * 256;
+                    CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr));
+
+
 
                     skipped[found_idx[0]] = 1;
                     skipped[g] = 1;
@@ -1534,8 +1546,11 @@ static bool try_fuse_multi_q4_0_gemv_tex(
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
 
-            size_t global[2] = { (size_t)ne01, 2 };
-            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+
+            size_t local[2]  = { 256, 1 };
+            size_t global[2] = { (((size_t)ne01 + 255) / 256) * 256, 2 };
+            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, local, 0, nullptr, nullptr));
+
 
             skipped[found_idx[0]] = 1;
             return true;
