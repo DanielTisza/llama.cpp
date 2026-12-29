@@ -490,7 +490,8 @@ static void ggml_backend_ocl_buffer_set_tensor(
         }
     }
 
-	//Q8_0 texture upload block
+
+	// Q8_0 texture upload block: CL_RGBA CL_UNSIGNED_INT32 (16 bytes/texel -> 2 texels per 32-weight block)
 	if (is_repackable_q8_0(tensor) && offset == 0 && size == ggml_nbytes(tensor)) {
         const int ne00 = (int)tensor->ne[0];
         const int ne01 = (int)tensor->ne[1];
@@ -500,12 +501,12 @@ static void ggml_backend_ocl_buffer_set_tensor(
         // Coalesced scales texture: width = ne01 (matches wavefront m), height = num_blocks * ne02
         size_t s_w   = (size_t)ne01;
         size_t s_h   = (size_t)num_blocks * (size_t)ne02;
-        size_t q_w   = (size_t)num_blocks * 8;
+        size_t q_w   = (size_t)num_blocks * 2; // 2 uint4 texels (32 bytes) per Q8_0 block
         size_t tex_h = (size_t)ne01 * (size_t)ne02;
 
         if (s_w <= 16384 && s_h <= 16384 && q_w <= 16384 && tex_h <= 16384) {
             std::vector<float>   tex_scales(s_w * s_h);
-            std::vector<uint8_t> tex_quants(q_w * tex_h * 4);
+            std::vector<uint8_t> tex_quants(q_w * tex_h * 16);
             const uint8_t * src_bytes = (const uint8_t *)data;
 
             for (int i02 = 0; i02 < ne02; i02++) {
@@ -515,14 +516,13 @@ static void ggml_backend_ocl_buffer_set_tensor(
                 for (int m = 0; m < ne01; m++) {
                     const uint8_t * row = src_slice + (size_t)m * tensor->nb[1];
                     size_t y = (size_t)i02 * (size_t)ne01 + (size_t)m;
-                    uint8_t * dst_q = tex_quants.data() + y * q_w * 4;
+                    uint8_t * dst_q = tex_quants.data() + y * q_w * 16;
 
                     for (int b = 0; b < num_blocks; b++) {
                         const uint8_t * blk = row + (size_t)b * 34;
                         uint16_t h_bits = 0;
                         std::memcpy(&h_bits, blk, 2);
-                        // Coalesced [b][m] layout + pre-multiply by 127.0f for CL_SNORM_INT8
-                        dst_s_slice[(size_t)b * s_w + (size_t)m] = ggml_fp16_to_fp32(h_bits) * 127.0f;
+                        dst_s_slice[(size_t)b * s_w + (size_t)m] = ggml_fp16_to_fp32(h_bits);
                         std::memcpy(dst_q + (size_t)b * 32, blk + 2, 32);
                     }
                 }
@@ -530,7 +530,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
 
             cl_int img_err1 = CL_SUCCESS, img_err2 = CL_SUCCESS;
             cl_image_format fmt_scales = { CL_R,    CL_FLOAT };
-            cl_image_format fmt_quants = { CL_RGBA, CL_SNORM_INT8 };
+            cl_image_format fmt_quants = { CL_RGBA, CL_UNSIGNED_INT32 };
 
             cl_image_desc desc_s = {};
             desc_s.image_type   = CL_MEM_OBJECT_IMAGE2D;
@@ -553,7 +553,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
                 }
                 ctx->tex_map[tensor_offset] = { s_img, q_img };
                 if (repacked_count < 3) {
-                    fprintf(stderr, "[ocl-diag] uploaded Q8_0 coalesced scales (%zux%zu) + SNORM_INT8 (%zux%zu) for '%s'\n",
+                    fprintf(stderr, "[ocl-diag] uploaded Q8_0 coalesced scales (%zux%zu) + UINT32x4 (%zux%zu) for '%s'\n",
                             s_w, s_h, q_w, tex_h, tensor->name);
                 }
                 repacked_count++;
@@ -563,6 +563,7 @@ static void ggml_backend_ocl_buffer_set_tensor(
             if (q_img) clReleaseMemObject(q_img);
         }
     }
+
 	
 
 
