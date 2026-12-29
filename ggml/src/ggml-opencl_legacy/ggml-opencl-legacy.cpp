@@ -156,6 +156,24 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q8_0_gemv_tex_glu    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_glu",    &err); CL_CHECK(err);
 
 
+			// Kernel spill & max workgroup diagnostics
+			auto log_kernel_info = [&](const char * name, cl_kernel k) {
+				cl_ulong priv_mem = 0;
+				size_t max_wg = 0;
+				clGetKernelWorkGroupInfo(k, state.device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(priv_mem), &priv_mem, nullptr);
+				clGetKernelWorkGroupInfo(k, state.device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, nullptr);
+				fprintf(stderr, "[ocl-diag] %-28s | spill_bytes=%llu | max_wg=%zu\n",
+						name, (unsigned long long)priv_mem, max_wg);
+			};
+			log_kernel_info("q4_0_gemv_tex",        state.k_q4_0_gemv_tex);
+			log_kernel_info("q4_0_gemm_tex",        state.k_q4_0_gemm_tex);
+			log_kernel_info("q8_0_gemv_tex",        state.k_q8_0_gemv_tex);
+			log_kernel_info("q8_0_gemm_tex",        state.k_q8_0_gemm_tex);
+			log_kernel_info("q8_0_gemv_tex_triple", state.k_q8_0_gemv_tex_triple);
+			log_kernel_info("q8_0_gemv_tex_glu",    state.k_q8_0_gemv_tex_glu);
+			
+
+
             GGML_LOG_INFO("ggml_opencl_legacy: initialized GPU '%s' (VRAM: %zu MB)\n",
                           state.device_name.c_str(), state.vram_total / (1024 * 1024));
 
@@ -1529,6 +1547,7 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
 
     //bool profile_this = (graph_calls >= 10 && graph_calls <= 60);
 	//bool profile_this = (graph_calls >= 10 && graph_calls <= 20);
+	//bool profile_this = (graph_calls >= 15 && graph_calls <= 35);
 	bool profile_this = false;
 
     static double op_ms[GGML_OP_COUNT] = { 0 };
@@ -1638,7 +1657,8 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
         }
     }
 
-	if (graph_calls == 60) {
+	//if (graph_calls == 60) {
+	if (graph_calls == 35) {
         fprintf(stderr, "\n[ocl-diag] === 50-subgraph GPU Op Timing Breakdown ===\n");
         for (int op = 0; op < GGML_OP_COUNT; op++) {
             if (op_cnt[op] > 0) {
