@@ -1519,6 +1519,35 @@ __kernel void op_mul_f32(
     *(__global float *)(dst_base + dst_off + (ulong)i0*nb0 + (ulong)i1*nb1 + (ulong)i2*nb2 + (ulong)i3*nb3) = a * b;
 }
 
+__kernel void op_add_f32_vec4(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int total_vec4)
+{
+    int idx = get_global_id(0);
+    if (idx >= total_vec4) return;
+    __global const float4 * restrict s0 = (__global const float4 * restrict)(src0_base + src0_off);
+    __global const float4 * restrict s1 = (__global const float4 * restrict)(src1_base + src1_off);
+    __global       float4 * restrict d  = (__global       float4 * restrict)(dst_base  + dst_off);
+    d[idx] = s0[idx] + s1[idx];
+}
+
+__kernel void op_mul_f32_vec4(
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int total_vec4)
+{
+    int idx = get_global_id(0);
+    if (idx >= total_vec4) return;
+    __global const float4 * restrict s0 = (__global const float4 * restrict)(src0_base + src0_off);
+    __global const float4 * restrict s1 = (__global const float4 * restrict)(src1_base + src1_off);
+    __global       float4 * restrict d  = (__global       float4 * restrict)(dst_base  + dst_off);
+    d[idx] = s0[idx] * s1[idx];
+}
+
+
 __kernel void op_scale_f32(
     __global const uchar * src0_base, ulong src0_off,
     __global       uchar * dst_base,  ulong dst_off,
@@ -1693,9 +1722,9 @@ __kernel void op_rope_f32(
 
 
 __kernel void op_soft_max_f32(
-    __global const uchar * src0_base, ulong src0_off,
-    __global const uchar * src1_base, ulong src1_off,
-    __global       uchar * dst_base,  ulong dst_off,
+    __global const uchar * restrict src0_base, ulong src0_off,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
     int has_mask, int mask_is_f16,
     int ne00, int ne01, int ne02, int ne03,
     ulong nb01, ulong nb02, ulong nb03,
@@ -1704,48 +1733,83 @@ __kernel void op_soft_max_f32(
     ulong nb1,  ulong nb2,  ulong nb3,
     float scale)
 {
-    int row = get_global_id(0);
+    int row = get_group_id(0);
+    int lid = get_local_id(0);
+
     int i01 = row % ne01;
     int t2  = row / ne01;
     int i02 = t2 % ne02;
     int i03 = t2 / ne02;
     if (i03 >= ne03) return;
 
-    __global const float * sp = (__global const float *)(src0_base + src0_off + (ulong)i01*nb01 + (ulong)i02*nb02 + (ulong)i03*nb03);
-    __global       float * dp = (__global       float *)(dst_base  + dst_off  + (ulong)i01*nb1  + (ulong)i02*nb2  + (ulong)i03*nb3);
+    __global const float * restrict sp = (__global const float * restrict)(src0_base + src0_off + (ulong)i01*nb01 + (ulong)i02*nb02 + (ulong)i03*nb03);
+    __global       float * restrict dp = (__global       float * restrict)(dst_base  + dst_off  + (ulong)i01*nb1  + (ulong)i02*nb2  + (ulong)i03*nb3);
 
     int i12 = i02 % ne12;
     int i13 = i03 % ne13;
-    __global const uchar * mp_raw = has_mask ? (src1_base + src1_off + (ulong)i01*nb11 + (ulong)i12*nb12 + (ulong)i13*nb13) : 0;
+    __global const uchar * restrict mp_raw = has_mask ? (src1_base + src1_off + (ulong)i01*nb11 + (ulong)i12*nb12 + (ulong)i13*nb13) : 0;
 
-    float max_val = -INFINITY;
-    for (int i = 0; i < ne00; i++) {
+    // 1. Coalesced strided pass to compute scaled (+ masked) logits and thread-local max
+    float local_max = -INFINITY;
+    for (int i = lid; i < ne00; i += 64) {
         float v = sp[i] * scale;
         if (has_mask) {
             if (mask_is_f16) {
-                __global const ushort * mp16 = (__global const ushort *)mp_raw;
-                v += f16_to_f32(mp16[i]);
+                v += f16_to_f32(((__global const ushort * restrict)mp_raw)[i]);
             } else {
-                __global const float * mp32 = (__global const float *)mp_raw;
-                v += mp32[i];
+                v += ((__global const float * restrict)mp_raw)[i];
             }
         }
         dp[i] = v;
-        if (v > max_val) max_val = v;
+        local_max = fmax(local_max, v);
     }
 
-    float sum = 0.0f;
-    for (int i = 0; i < ne00; i++) {
+    __local float lbuf[64];
+    lbuf[lid] = local_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 32) lbuf[lid] = fmax(lbuf[lid], lbuf[lid + 32]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) lbuf[lid] = fmax(lbuf[lid], lbuf[lid + 16]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 8)  lbuf[lid] = fmax(lbuf[lid], lbuf[lid + 8]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 4)  lbuf[lid] = fmax(lbuf[lid], lbuf[lid + 4]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 2)  lbuf[lid] = fmax(lbuf[lid], lbuf[lid + 2]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float max_val = fmax(lbuf[0], lbuf[1]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 2. Coalesced exp(x - max) and thread-local sum
+    float local_sum = 0.0f;
+    for (int i = lid; i < ne00; i += 64) {
         float e = exp(dp[i] - max_val);
         dp[i] = e;
-        sum += e;
+        local_sum += e;
     }
 
-    float inv_sum = 1.0f / sum;
-    for (int i = 0; i < ne00; i++) {
+    lbuf[lid] = local_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 32) lbuf[lid] += lbuf[lid + 32];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) lbuf[lid] += lbuf[lid + 16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 8)  lbuf[lid] += lbuf[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 4)  lbuf[lid] += lbuf[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 2)  lbuf[lid] += lbuf[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_sum = 1.0f / (lbuf[0] + lbuf[1]);
+
+    // 3. Coalesced normalization write
+    for (int i = lid; i < ne00; i += 64) {
         dp[i] *= inv_sum;
     }
 }
+
+
+
 
 __kernel void op_cpy_f32(
     __global const uchar * src0_base, ulong src0_off,

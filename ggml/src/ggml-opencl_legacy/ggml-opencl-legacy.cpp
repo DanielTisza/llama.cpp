@@ -66,6 +66,8 @@ struct ggml_opencl_legacy_state {
 	cl_kernel 		k_q8_0_gemm_tex        = nullptr;
 	cl_kernel 		k_q8_0_gemv_tex_triple = nullptr;
 	cl_kernel 		k_q8_0_gemv_tex_glu    = nullptr;
+	cl_kernel		k_add_vec4 = nullptr;
+	cl_kernel		k_mul_vec4 = nullptr;
 
 	cl_mem          x_img = nullptr;
 	
@@ -227,6 +229,8 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q8_0_gemm_tex        = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemm_tex",        &err); CL_CHECK(err);
 			state.k_q8_0_gemv_tex_triple = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_triple", &err); CL_CHECK(err);
 			state.k_q8_0_gemv_tex_glu    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_glu",    &err); CL_CHECK(err);
+			state.k_add_vec4 = clCreateKernel(state.program, "op_add_f32_vec4", &err); CL_CHECK(err);
+			state.k_mul_vec4 = clCreateKernel(state.program, "op_mul_f32_vec4", &err); CL_CHECK(err);
 
 
 			// Kernel spill & max workgroup diagnostics
@@ -1021,8 +1025,7 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 }
 
 
-
-static void ggml_opencl_legacy_bin_op(ggml_opencl_legacy_state & ocl, cl_kernel kernel, struct ggml_tensor * dst) {
+static void ggml_opencl_legacy_bin_op(ggml_opencl_legacy_state & ocl, cl_kernel kernel, cl_kernel vec4_kernel, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
@@ -1031,6 +1034,27 @@ static void ggml_opencl_legacy_bin_op(ggml_opencl_legacy_state & ocl, cl_kernel 
     get_tensor_cl_mem(src1, mem1, off1);
     get_tensor_cl_mem(dst,  memd, offd);
 
+	//Dispatch float4 fast path when tensors are contiguous, identically shaped, and divisible by 4
+    int64_t total_elems = ggml_nelements(dst);
+    if (vec4_kernel &&
+        ggml_are_same_shape(src0, src1) && ggml_are_same_shape(src0, dst) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        (total_elems % 4 == 0) && (off0 % 16 == 0) && (off1 % 16 == 0) && (offd % 16 == 0)) {
+        int total_vec4 = (int)(total_elems / 4);
+        int arg = 0;
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(cl_mem),   &mem0));
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(cl_ulong), &off0));
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(cl_mem),   &mem1));
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(cl_ulong), &off1));
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(cl_mem),   &memd));
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(cl_ulong), &offd));
+        CL_CHECK(clSetKernelArg(vec4_kernel, arg++, sizeof(int),      &total_vec4));
+        size_t global = (size_t)total_vec4;
+        CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, vec4_kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+        return;
+    }
+
+	//Scalar fallback
     int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
     int ne10 = (int)src1->ne[0], ne11 = (int)src1->ne[1], ne12 = (int)src1->ne[2], ne13 = (int)src1->ne[3];
     cl_ulong nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
@@ -1231,56 +1255,64 @@ static void ggml_opencl_legacy_rope(ggml_opencl_legacy_state & ocl, struct ggml_
 
 
 static void ggml_opencl_legacy_soft_max(ggml_opencl_legacy_state & ocl, struct ggml_tensor * dst) {
-const struct ggml_tensor * src0 = dst->src[0];
-const struct ggml_tensor * src1 = dst->src[1];
-cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
-cl_ulong off0 = 0, off1 = 0, offd = 0;
-get_tensor_cl_mem(src0, mem0, off0);
-get_tensor_cl_mem(dst,  memd, offd);
-if (src1) {
-get_tensor_cl_mem(src1, mem1, off1);
-} else {
-mem1 = mem0;
-}
 
-int has_mask    = src1 ? 1 : 0;
-int mask_is_f16 = (src1 && src1->type == GGML_TYPE_F16) ? 1 : 0;
-int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
-cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
-int ne12 = src1 ? (int)src1->ne[2] : 1;
-int ne13 = src1 ? (int)src1->ne[3] : 1;
-cl_ulong nb11 = src1 ? src1->nb[1] : 0;
-cl_ulong nb12 = src1 ? src1->nb[2] : 0;
-cl_ulong nb13 = src1 ? src1->nb[3] : 0;
-cl_ulong nb1  = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
-float scale   = ggml_get_op_params_f32(dst, 0);
-int arg = 0;
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_mem), &mem0));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &off0));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_mem), &mem1));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &off1));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_mem), &memd));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &offd));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &has_mask));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &mask_is_f16));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne00));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne01));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne02));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne03));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb01));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb02));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb03));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne12));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne13));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb11));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb12));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb13));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb1));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb2));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb3));
-CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(float), &scale));
-size_t nrows = (size_t)ggml_nrows(dst);
-CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_soft_max, 1, nullptr, &nrows, nullptr, 0, nullptr, nullptr));
+	const struct ggml_tensor * src0 = dst->src[0];
+	const struct ggml_tensor * src1 = dst->src[1];
+	cl_mem mem0 = nullptr, mem1 = nullptr, memd = nullptr;
+	cl_ulong off0 = 0, off1 = 0, offd = 0;
+	get_tensor_cl_mem(src0, mem0, off0);
+	get_tensor_cl_mem(dst,  memd, offd);
+
+	if (src1) {
+		get_tensor_cl_mem(src1, mem1, off1);
+	} else {
+		mem1 = mem0;
+	}
+
+	int has_mask    = src1 ? 1 : 0;
+	int mask_is_f16 = (src1 && src1->type == GGML_TYPE_F16) ? 1 : 0;
+	int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne02 = (int)src0->ne[2], ne03 = (int)src0->ne[3];
+	cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+	int ne12 = src1 ? (int)src1->ne[2] : 1;
+	int ne13 = src1 ? (int)src1->ne[3] : 1;
+	cl_ulong nb11 = src1 ? src1->nb[1] : 0;
+	cl_ulong nb12 = src1 ? src1->nb[2] : 0;
+	cl_ulong nb13 = src1 ? src1->nb[3] : 0;
+	cl_ulong nb1  = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
+	float scale   = ggml_get_op_params_f32(dst, 0);
+	int arg = 0;
+
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_mem), &mem0));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &off0));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_mem), &mem1));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &off1));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_mem), &memd));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &offd));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &has_mask));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &mask_is_f16));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne00));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne01));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne02));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne03));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb01));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb02));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb03));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne12));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(int), &ne13));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb11));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb12));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb13));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb1));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb2));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(cl_ulong), &nb3));
+	CL_CHECK(clSetKernelArg(ocl.k_soft_max, arg++, sizeof(float), &scale));
+
+	//Launch with a 64-thread local workgroup
+	size_t nrows = (size_t)ggml_nrows(dst);
+	size_t local = 64;
+	size_t global = nrows * local;
+	CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, ocl.k_soft_max, 1, nullptr, &global, &local, 0, nullptr, nullptr));
+
 }
 
 
@@ -1708,7 +1740,8 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
     //bool profile_this = (graph_calls >= 10 && graph_calls <= 60);
 	//bool profile_this = (graph_calls >= 10 && graph_calls <= 20);
 	//bool profile_this = (graph_calls >= 15 && graph_calls <= 35);
-	bool profile_this = false;
+	bool profile_this = (graph_calls == 20);
+	//bool profile_this = false;
 
     static double op_ms[GGML_OP_COUNT] = { 0 };
     static int    op_cnt[GGML_OP_COUNT] = { 0 };
@@ -1744,11 +1777,13 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
 
 
 			case GGML_OP_ADD:
-				ggml_opencl_legacy_bin_op(ocl, ocl.k_add, node);
+				ggml_opencl_legacy_bin_op(ocl, ocl.k_add, ocl.k_add_vec4, node);
 				break;
 			case GGML_OP_MUL:
-				ggml_opencl_legacy_bin_op(ocl, ocl.k_mul, node);
+				ggml_opencl_legacy_bin_op(ocl, ocl.k_mul, ocl.k_mul_vec4, node);
 				break;
+
+
 			case GGML_OP_SCALE:
 				ggml_opencl_legacy_scale_or_gelu(ocl, node, true);
 				break;
@@ -1818,7 +1853,8 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
     }
 
 	//if (graph_calls == 60) {
-	if (graph_calls == 35) {
+	//if (graph_calls == 35) {
+	if (graph_calls == 20) {
         fprintf(stderr, "\n[ocl-diag] === 50-subgraph GPU Op Timing Breakdown ===\n");
         for (int op = 0; op < GGML_OP_COUNT; op++) {
             if (op_cnt[op] > 0) {
