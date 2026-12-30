@@ -868,14 +868,16 @@ __kernel void mul_mat_q8_0_f32_gemv_tex(
         uint4 q1 = read_imageui(quants_img, q4_sampler, (int2)(qx + 1, m));
 
         float4 acc = (float4)(0.0f);
-        acc = fma(convert_float4(as_char4(q0.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)), acc);
+        float4 w, xv;
+
+        w = convert_float4(as_char4(q0.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q0.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q0.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q0.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)); acc = fma(w, xv, acc);
 
         sum = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum);
     }
@@ -883,6 +885,7 @@ __kernel void mul_mat_q8_0_f32_gemv_tex(
     __global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off);
     dst_ptr[m] = sum;
 }
+
 
 __kernel void mul_mat_q8_0_f32_gemv_tex_triple(
     __read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
@@ -931,14 +934,16 @@ __kernel void mul_mat_q8_0_f32_gemv_tex_triple(
         }
 
         float4 acc = (float4)(0.0f);
-        acc = fma(convert_float4(as_char4(q0.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)), acc);
+        float4 w, xv;
+
+        w = convert_float4(as_char4(q0.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q0.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q0.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q0.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)); acc = fma(w, xv, acc);
+        w = convert_float4(as_char4(q1.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)); acc = fma(w, xv, acc);
 
         sum = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum);
     }
@@ -948,6 +953,7 @@ __kernel void mul_mat_q8_0_f32_gemv_tex_triple(
                                                      : (__global float * restrict)(dst2_base + dst2_off);
     dst_ptr[m] = sum;
 }
+
 
 __kernel void mul_mat_q8_0_f32_gemv_tex_glu(
     __read_only image2d_t scales_gate, __read_only image2d_t quants_gate,
@@ -962,47 +968,55 @@ __kernel void mul_mat_q8_0_f32_gemv_tex_glu(
     int num_blocks = ne00 >> 5;
 
     float sum_gate = 0.0f;
-    for (int b = 0; b < num_blocks; b++) {
-        float d = read_imagef(scales_gate, q4_sampler, (int2)(m, b)).x;
-        int qx = b << 1;
-        int xx = b << 3;
+    {
+        for (int b = 0; b < num_blocks; b++) {
+            float d = read_imagef(scales_gate, q4_sampler, (int2)(m, b)).x;
+            int qx = b << 1;
+            int xx = b << 3;
 
-        uint4 q0 = read_imageui(quants_gate, q4_sampler, (int2)(qx + 0, m));
-        uint4 q1 = read_imageui(quants_gate, q4_sampler, (int2)(qx + 1, m));
+            uint4 q0 = read_imageui(quants_gate, q4_sampler, (int2)(qx + 0, m));
+            uint4 q1 = read_imageui(quants_gate, q4_sampler, (int2)(qx + 1, m));
 
-        float4 acc = (float4)(0.0f);
-        acc = fma(convert_float4(as_char4(q0.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)), acc);
+            float4 acc = (float4)(0.0f);
+            float4 w, xv;
 
-        sum_gate = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum_gate);
+            w = convert_float4(as_char4(q0.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q0.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q0.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q0.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)); acc = fma(w, xv, acc);
+
+            sum_gate = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum_gate);
+        }
     }
 
     float sum_up = 0.0f;
-    for (int b = 0; b < num_blocks; b++) {
-        float d = read_imagef(scales_up, q4_sampler, (int2)(m, b)).x;
-        int qx = b << 1;
-        int xx = b << 3;
+    {
+        for (int b = 0; b < num_blocks; b++) {
+            float d = read_imagef(scales_up, q4_sampler, (int2)(m, b)).x;
+            int qx = b << 1;
+            int xx = b << 3;
 
-        uint4 q0 = read_imageui(quants_up, q4_sampler, (int2)(qx + 0, m));
-        uint4 q1 = read_imageui(quants_up, q4_sampler, (int2)(qx + 1, m));
+            uint4 q0 = read_imageui(quants_up, q4_sampler, (int2)(qx + 0, m));
+            uint4 q1 = read_imageui(quants_up, q4_sampler, (int2)(qx + 1, m));
 
-        float4 acc = (float4)(0.0f);
-        acc = fma(convert_float4(as_char4(q0.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)), acc);
-        acc = fma(convert_float4(as_char4(q0.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.x)), read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.y)), read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.z)), read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)), acc);
-        acc = fma(convert_float4(as_char4(q1.w)), read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)), acc);
+            float4 acc = (float4)(0.0f);
+            float4 w, xv;
 
-        sum_up = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum_up);
+            w = convert_float4(as_char4(q0.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 0, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q0.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 1, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q0.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 2, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q0.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 3, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.x)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 4, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.y)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 5, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.z)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 6, 0)); acc = fma(w, xv, acc);
+            w = convert_float4(as_char4(q1.w)); xv = read_imagef(x_img, q4_sampler, (int2)(xx + 7, 0)); acc = fma(w, xv, acc);
+
+            sum_up = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum_up);
+        }
     }
 
     float act;
@@ -1036,36 +1050,36 @@ __kernel void mul_mat_q8_0_f32_gemm_tex(
     int z = get_global_id(2);
     if (m >= ne01 || n >= ne11) return;
 
-    int i12 = z % ne12;
-    int i13 = z / ne12;
-    int i02 = i12 / r2;
-    int num_blocks = ne00 >> 5;
-    int y = i02 * ne01 + m;
-    int sy_base = i02 * num_blocks;
+	int i12 = z % ne12;
+	int i13 = z / ne12;
+	int i02 = i12 / r2;
+	int num_blocks = ne00 >> 5;
+	int y = i02 * ne01 + m;
+	int sy_base = i02 * num_blocks;
+	__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+	float sum = 0.0f;
 
-    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+	for (int b = 0; b < num_blocks; b++) {
 
-    float sum = 0.0f;
+		float d = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + b)).x;
+		int qx = b << 1;
 
-    for (int b = 0; b < num_blocks; b++) {
-        float d = read_imagef(scales_img, q4_sampler, (int2)(m, sy_base + b)).x;
-        int qx = b << 1;
+		uint4 q0 = read_imageui(quants_img, q4_sampler, (int2)(qx + 0, y));
+		uint4 q1 = read_imageui(quants_img, q4_sampler, (int2)(qx + 1, y));
 
-        uint4 q0 = read_imageui(quants_img, q4_sampler, (int2)(qx + 0, y));
-        uint4 q1 = read_imageui(quants_img, q4_sampler, (int2)(qx + 1, y));
+		__global const float * restrict xb = x_ptr + (b << 5);
+		float4 acc = (float4)(0.0f);
+		float4 w, xv;
 
-        __global const float * restrict xb = x_ptr + (b << 5);
-        float4 acc = (float4)(0.0f);
-
-	acc = fma(convert_float4(as_char4(q0.x)), vload4(0, xb), acc);
-	acc = fma(convert_float4(as_char4(q0.y)), vload4(1, xb), acc);
-	acc = fma(convert_float4(as_char4(q0.z)), vload4(2, xb), acc);
-	acc = fma(convert_float4(as_char4(q0.w)), vload4(3, xb), acc);
-	acc = fma(convert_float4(as_char4(q1.x)), vload4(4, xb), acc);
-	acc = fma(convert_float4(as_char4(q1.y)), vload4(5, xb), acc);
-	acc = fma(convert_float4(as_char4(q1.z)), vload4(6, xb), acc);
-	acc = fma(convert_float4(as_char4(q1.w)), vload4(7, xb), acc);
-	sum = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum);
+		w = convert_float4(as_char4(q0.x)); xv = vload4(0, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q0.y)); xv = vload4(1, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q0.z)); xv = vload4(2, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q0.w)); xv = vload4(3, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q1.x)); xv = vload4(4, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q1.y)); xv = vload4(5, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q1.z)); xv = vload4(6, xb); acc = fma(w, xv, acc);
+		w = convert_float4(as_char4(q1.w)); xv = vload4(7, xb); acc = fma(w, xv, acc);
+		sum = fma(d, (acc.x + acc.y) + (acc.z + acc.w), sum);
 	}
 	__global float * restrict dst_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
 	dst_ptr[m] = sum;
