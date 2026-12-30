@@ -68,6 +68,8 @@ struct ggml_opencl_legacy_state {
 	cl_kernel 		k_q8_0_gemv_tex_glu    = nullptr;
 	cl_kernel		k_add_vec4 = nullptr;
 	cl_kernel		k_mul_vec4 = nullptr;
+	cl_kernel		k_q4_0_gemm_tex_ximg = nullptr;
+	cl_kernel		k_q8_0_gemm_tex_ximg = nullptr;
 
 	cl_mem          x_img = nullptr;
 	
@@ -231,6 +233,8 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q8_0_gemv_tex_glu    = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemv_tex_glu",    &err); CL_CHECK(err);
 			state.k_add_vec4 = clCreateKernel(state.program, "op_add_f32_vec4", &err); CL_CHECK(err);
 			state.k_mul_vec4 = clCreateKernel(state.program, "op_mul_f32_vec4", &err); CL_CHECK(err);
+			state.k_q4_0_gemm_tex_ximg = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex_ximg", &err); CL_CHECK(err);
+			state.k_q8_0_gemm_tex_ximg = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemm_tex_ximg", &err); CL_CHECK(err);
 
 
 			// Kernel spill & max workgroup diagnostics
@@ -244,10 +248,12 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			};
 			log_kernel_info("q4_0_gemv_tex",        state.k_q4_0_gemv_tex);
 			log_kernel_info("q4_0_gemm_tex",        state.k_q4_0_gemm_tex);
+			log_kernel_info("q4_0_gemm_tex_ximg",    state.k_q4_0_gemm_tex_ximg);
 			log_kernel_info("q8_0_gemv_tex",        state.k_q8_0_gemv_tex);
 			log_kernel_info("q8_0_gemm_tex",        state.k_q8_0_gemm_tex);
 			log_kernel_info("q8_0_gemv_tex_triple", state.k_q8_0_gemv_tex_triple);
 			log_kernel_info("q8_0_gemv_tex_glu",    state.k_q8_0_gemv_tex_glu);
+			log_kernel_info("q8_0_gemm_tex_ximg",    state.k_q8_0_gemm_tex_ximg);
 			
 
 			// Allocate a reusable x_img
@@ -256,7 +262,7 @@ static ggml_opencl_legacy_state & get_ocl_state() {
                 cl_image_desc desc_x = {};
                 desc_x.image_type   = CL_MEM_OBJECT_IMAGE2D;
                 desc_x.image_width  = 16384;
-                desc_x.image_height = 1;
+				desc_x.image_height = 64;
                 cl_int x_err = CL_SUCCESS;
                 state.x_img = clCreateImage(state.context, CL_MEM_READ_ONLY, &fmt_x, &desc_x, nullptr, &x_err);
                 if (x_err != CL_SUCCESS) {
@@ -690,15 +696,19 @@ static inline void get_tensor_cl_mem(const struct ggml_tensor * t, cl_mem & out_
 }
 
 
-static inline bool stage_x_to_image(ggml_opencl_legacy_state & ocl, cl_mem mem_x, cl_ulong off_x, int ne00) {
-    if (!ocl.x_img || (ne00 & 3) != 0 || (ne00 >> 2) > 16384) {
+static inline bool stage_x_to_image(ggml_opencl_legacy_state & ocl, cl_mem mem_x, cl_ulong off_x, int ne00, int ne11 = 1, cl_ulong nb11 = 0) {
+    if (!ocl.x_img || (ne00 & 3) != 0 || (ne00 >> 2) > 16384 || ne11 < 1 || ne11 > 64) {
+        return false;
+    }
+    if (ne11 > 1 && nb11 != (cl_ulong)ne00 * sizeof(float)) {
         return false;
     }
     size_t origin[3] = { 0, 0, 0 };
-    size_t region[3] = { (size_t)(ne00 >> 2), 1, 1 };
+    size_t region[3] = { (size_t)(ne00 >> 2), (size_t)ne11, 1 };
     CL_CHECK(clEnqueueCopyBufferToImage(ocl.queue, mem_x, ocl.x_img, (size_t)off_x, origin, region, 0, nullptr, nullptr));
     return true;
 }
+
 
 
 
@@ -736,6 +746,40 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
         if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_img && tex_it->second.quants_img) {
             cl_mem s_img = tex_it->second.scales_img;
             cl_mem q_img = tex_it->second.quants_img;
+
+			if (ne12 == 1 && ne13 == 1 && stage_x_to_image(ocl, mem1, off1, ne00, ne11, nb11)) {
+				if (ne11 == 1) {
+					cl_kernel kernel = ocl.k_q4_0_gemv_tex;
+					int arg = 0;
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+
+					size_t global = (size_t)ne01;
+					CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+					return;
+				} else {
+					cl_kernel kernel = ocl.k_q4_0_gemm_tex_ximg;
+					int arg = 0;
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
+					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+
+					size_t global[2] = { (size_t)ne01, (size_t)ne11 };
+					CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+					return;
+				}
+			}
 
             if (ne11 == 1) {
                 cl_kernel kernel = ocl.k_q4_0_gemv_tex;
@@ -801,7 +845,8 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
             cl_mem q_img = tex_it->second.quants_img;
 
 
-			if (ne11 == 1 && ne12 == 1 && ne13 == 1 && stage_x_to_image(ocl, mem1, off1, ne00)) {
+			if (ne11 == 1 && ne12 == 1 && ne13 == 1 && stage_x_to_image(ocl, mem1, off1, ne00))
+			{
                 cl_kernel kernel = ocl.k_q8_0_gemv_tex;
                 int arg = 0;
                 CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem), &s_img));
@@ -816,6 +861,24 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
                 CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
                 return;
             }
+			else if (ne12 == 1 && ne13 == 1 && stage_x_to_image(ocl, mem1, off1, ne00, ne11, nb11))
+			{
+				cl_kernel kernel = ocl.k_q8_0_gemm_tex_ximg;
+				int arg = 0;
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+
+				size_t global[2] = { (size_t)ne01, (size_t)ne11 };
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+				return;
+			}
 			else 
 			{
                 cl_kernel kernel = ocl.k_q8_0_gemm_tex;
@@ -1580,6 +1643,9 @@ static bool try_fuse_multi_q4_0_gemv_tex(
             }
 			else
 			{
+				bool staged = stage_x_to_image(ocl, mem_x, off_x, ne00);
+				GGML_ASSERT(staged);
+
 				cl_kernel kernel = ocl.k_q4_0_gemv_tex_triple;
 			
 				int arg = 0;
@@ -1589,8 +1655,7 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s2));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q2));
-				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
-				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
@@ -1668,6 +1733,9 @@ static bool try_fuse_multi_q4_0_gemv_tex(
                     }
 					else
 					{
+						bool staged = stage_x_to_image(ocl, mem_x, off_x, ne00);
+						GGML_ASSERT(staged);
+
 						cl_kernel kernel = ocl.k_q4_0_gemv_tex_glu;
 
 						int arg = 0;
@@ -1675,8 +1743,7 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_gate));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_up));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_up));
-						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
-						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d_glu));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d_glu));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
@@ -1701,14 +1768,17 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 
         // Fallback: dual GEMV without GLU fusion (Q4_0 only)
         if (!is_q8) {
+
+			bool staged = stage_x_to_image(ocl, mem_x, off_x, ne00);
+			GGML_ASSERT(staged);
+
             cl_kernel kernel = ocl.k_q4_0_gemv_tex_dual;
             int arg = 0;
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q0));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s1));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
             CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
