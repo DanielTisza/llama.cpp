@@ -70,6 +70,11 @@ struct ggml_opencl_legacy_state {
 	cl_kernel		k_mul_vec4 = nullptr;
 	cl_kernel		k_q4_0_gemm_tex_ximg = nullptr;
 	cl_kernel		k_q8_0_gemm_tex_ximg = nullptr;
+	cl_kernel		k_q4_0_gemv_tex_lds        = nullptr;
+	cl_kernel		k_q4_0_gemm_tex_lds        = nullptr;
+	cl_kernel		k_q4_0_gemv_tex_dual_lds   = nullptr;
+	cl_kernel		k_q4_0_gemv_tex_triple_lds = nullptr;
+	cl_kernel		k_q4_0_gemv_tex_glu_lds    = nullptr;
 
 	cl_mem          x_img = nullptr;
 	
@@ -235,6 +240,11 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_mul_vec4 = clCreateKernel(state.program, "op_mul_f32_vec4", &err); CL_CHECK(err);
 			state.k_q4_0_gemm_tex_ximg = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex_ximg", &err); CL_CHECK(err);
 			state.k_q8_0_gemm_tex_ximg = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemm_tex_ximg", &err); CL_CHECK(err);
+			state.k_q4_0_gemv_tex_lds        = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_lds",        &err); CL_CHECK(err);
+			state.k_q4_0_gemm_tex_lds        = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex_lds",        &err); CL_CHECK(err);
+			state.k_q4_0_gemv_tex_dual_lds   = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_dual_lds",   &err); CL_CHECK(err);
+			state.k_q4_0_gemv_tex_triple_lds = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_triple_lds", &err); CL_CHECK(err);
+			state.k_q4_0_gemv_tex_glu_lds    = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_glu_lds",    &err); CL_CHECK(err);
 
 
 			// Kernel spill & max workgroup diagnostics
@@ -254,6 +264,11 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			log_kernel_info("q8_0_gemv_tex_triple", state.k_q8_0_gemv_tex_triple);
 			log_kernel_info("q8_0_gemv_tex_glu",    state.k_q8_0_gemv_tex_glu);
 			log_kernel_info("q8_0_gemm_tex_ximg",    state.k_q8_0_gemm_tex_ximg);
+			log_kernel_info("k_q4_0_gemv_tex_lds",    		state.k_q4_0_gemv_tex_lds);
+			log_kernel_info("k_q4_0_gemm_tex_lds",    		state.k_q4_0_gemm_tex_lds);
+			log_kernel_info("k_q4_0_gemv_tex_dual_lds",		state.k_q4_0_gemv_tex_dual_lds);
+			log_kernel_info("k_q4_0_gemv_tex_triple_lds",	state.k_q4_0_gemv_tex_triple_lds);
+			log_kernel_info("k_q4_0_gemv_tex_glu_lds",		state.k_q4_0_gemv_tex_glu_lds);
 			
 
 			// Allocate a reusable x_img
@@ -740,99 +755,67 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 	// ========================================================================
     // 0a. Hardware Texture-Cached Q4_0 Fast Path (TeraScale 2 L1/L2 Tex Cache)
     // ========================================================================
-    if (is_q4_0 && src0->view_src == nullptr && src0->buffer != nullptr && is_repackable_q4_0(src0)) {
-        auto * buf0_ctx = (ggml_backend_ocl_buffer_context *)src0->buffer->context;
-        auto tex_it = buf0_ctx->tex_map.find((size_t)off0);
-        if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_img && tex_it->second.quants_img) {
-            cl_mem s_img = tex_it->second.scales_img;
-            cl_mem q_img = tex_it->second.quants_img;
+	if (is_q4_0 && src0->view_src == nullptr && src0->buffer != nullptr && is_repackable_q4_0(src0)) {
+		auto * buf0_ctx = (ggml_backend_ocl_buffer_context *)src0->buffer->context;
+		auto tex_it = buf0_ctx->tex_map.find((size_t)off0);
+		if (tex_it != buf0_ctx->tex_map.end() && tex_it->second.scales_img && tex_it->second.quants_img) {
+			cl_mem s_img = tex_it->second.scales_img;
+			cl_mem q_img = tex_it->second.quants_img;
 
-			if (ne12 == 1 && ne13 == 1 && stage_x_to_image(ocl, mem1, off1, ne00, ne11, nb11)) {
-				if (ne11 == 1) {
-					cl_kernel kernel = ocl.k_q4_0_gemv_tex;
-					int arg = 0;
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+			size_t global0 = (((size_t)ne01 + 63) / 64) * 64;
 
-					size_t global = (size_t)ne01;
-					CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
-					return;
-				} else {
-					cl_kernel kernel = ocl.k_q4_0_gemm_tex_ximg;
-					int arg = 0;
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
-					CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+			if (ne11 == 1) {
+				cl_kernel kernel = ocl.k_q4_0_gemv_tex_lds;
+				int arg = 0;
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-					size_t global[2] = { (size_t)ne01, (size_t)ne11 };
-					CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
-					return;
-				}
+				size_t local[3]  = { 64, 1, 1 };
+				size_t global[3] = { global0, (size_t)ne12, (size_t)ne13 };
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+				return;
+			} else {
+				cl_kernel kernel = ocl.k_q4_0_gemm_tex_lds;
+				int arg = 0;
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne12));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb11));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
+
+				size_t local[3]  = { 64, 1, 1 };
+				size_t global[3] = { global0, (size_t)ne11, (size_t)(ne12 * ne13) };
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+				return;
 			}
+		}
+	}
 
-            if (ne11 == 1) {
-                cl_kernel kernel = ocl.k_q4_0_gemv_tex;
-                int arg = 0;
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
-
-
-				size_t global[3] = { (size_t)ne01, (size_t)ne12, (size_t)ne13 };
-                CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
-
-
-                return;
-            } else {
-                cl_kernel kernel = ocl.k_q4_0_gemm_tex;
-                int arg = 0;
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem1));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off1));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &memd));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offd));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne11));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne12));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb11));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb12));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb13));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb1));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb2));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb3));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
-                CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
-
-                size_t global[3] = { (size_t)ne01, (size_t)ne11, (size_t)(ne12 * ne13) };
-                CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, nullptr, 0, nullptr, nullptr));
-                return;
-            }
-        }
-    }
 
 	// ========================================================================
     // 0b. Hardware CL_SNORM_INT8 Texture-Cached Q8_0 Fast Path
@@ -1643,11 +1626,7 @@ static bool try_fuse_multi_q4_0_gemv_tex(
             }
 			else
 			{
-				bool staged = stage_x_to_image(ocl, mem_x, off_x, ne00);
-				GGML_ASSERT(staged);
-
-				cl_kernel kernel = ocl.k_q4_0_gemv_tex_triple;
-			
+				cl_kernel kernel = ocl.k_q4_0_gemv_tex_triple_lds;
 				int arg = 0;
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q0));
@@ -1655,7 +1634,8 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s2));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q2));
-				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
+				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
@@ -1667,8 +1647,10 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_1));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_2));
 
-				size_t global = (size_t)(ne01_0 + ne01_1 + ne01_2);
-				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+				size_t total_rows = (size_t)(ne01_0 + ne01_1 + ne01_2);
+				size_t local  = 64;
+				size_t global = ((total_rows + 63) / 64) * 64;
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr));
 
 				skipped[found_idx[0]] = 1;
 				skipped[found_idx[1]] = 1;
@@ -1733,25 +1715,23 @@ static bool try_fuse_multi_q4_0_gemv_tex(
                     }
 					else
 					{
-						bool staged = stage_x_to_image(ocl, mem_x, off_x, ne00);
-						GGML_ASSERT(staged);
-
-						cl_kernel kernel = ocl.k_q4_0_gemv_tex_glu;
-
+						cl_kernel kernel = ocl.k_q4_0_gemv_tex_glu_lds;
 						int arg = 0;
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_gate));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_gate));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_up));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_up));
-						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
+						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
+						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d_glu));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d_glu));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
 						CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &glu_op));
 
-						size_t global = (size_t)ne01;
-						CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr));
+						size_t local  = 64;
+						size_t global = (((size_t)ne01 + 63) / 64) * 64;
+						CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr));
 
 						skipped[found_idx[0]] = 1;
 						skipped[g] = 1;
@@ -1769,25 +1749,24 @@ static bool try_fuse_multi_q4_0_gemv_tex(
         // Fallback: dual GEMV without GLU fusion (Q4_0 only)
         if (!is_q8) {
 
-			bool staged = stage_x_to_image(ocl, mem_x, off_x, ne00);
-			GGML_ASSERT(staged);
+            cl_kernel kernel = ocl.k_q4_0_gemv_tex_dual_lds;
+			int arg = 0;
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q0));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s1));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_x));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_x));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d1));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
+			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
 
-            cl_kernel kernel = ocl.k_q4_0_gemv_tex_dual;
-            int arg = 0;
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s0));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q0));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s1));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q1));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ocl.x_img));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d0));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d0));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &mem_d1));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d1));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
-            CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
-
-            size_t global[2] = { (size_t)ne01, 2 };
-            CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, nullptr, 0, nullptr, nullptr));
+			size_t local[2]  = { 64, 1 };
+			size_t global[2] = { (((size_t)ne01 + 63) / 64) * 64, 2 };
+			CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, local, 0, nullptr, nullptr));
 
             skipped[found_idx[0]] = 1;
             return true;
