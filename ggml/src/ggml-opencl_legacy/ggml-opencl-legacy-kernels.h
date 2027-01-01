@@ -1036,6 +1036,129 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_lds(
 }
 
 
+__kernel void mul_mat_q4_0_f32_gemm_tex_lds_n2(
+    __read_only image2d_t scales_img,
+    __read_only image2d_t quants_img,
+    __global const uchar * restrict src1_base, ulong src1_off,
+    __global       uchar * restrict dst_base,  ulong dst_off,
+    int ne00, int ne01, int ne11, int ne12,
+    ulong nb11, ulong nb12, ulong nb13,
+    ulong nb1,  ulong nb2,  ulong nb3,
+    int r2, int r3)
+{
+    int m      = get_global_id(0);
+    int lid    = get_local_id(0); // 0..63
+    int n_pair = get_global_id(1);
+    int n0     = n_pair << 1;
+    int n1     = n0 + 1;
+    int z      = get_global_id(2);
+    if (n0 >= ne11) return;
+
+    int i12 = z % ne12;
+    int i13 = z / ne12;
+    int i02 = i12 / r2;
+    int num_blocks = ne00 >> 5;
+    int y_base = i02 * num_blocks;
+
+    __global const float * restrict x0_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n0 * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
+    __global const float * restrict x1_ptr = (n1 < ne11)
+        ? (__global const float * restrict)(src1_base + src1_off + (ulong)n1 * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13)
+        : x0_ptr;
+
+    __local float4 lx0[64];
+    __local float4 lx1[64];
+
+    const uint4 magic     = (uint4)(0x4B000000u);
+    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+    const uint4 mask0f    = (uint4)(0x0Fu);
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+        int f4_idx = (b_base << 3) + lid;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((f4_idx << 2) < ne00) {
+            lx0[lid] = vload4((size_t)f4_idx, x0_ptr);
+            if (n1 < ne11) {
+                lx1[lid] = vload4((size_t)f4_idx, x1_ptr);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (m < ne01) {
+            int b_end = min(b_base + 8, num_blocks);
+            for (int b = b_base; b < b_end; b++) {
+                int2 coord = (int2)(m, y_base + b);
+                float d  = read_imagef(scales_img, q4_sampler, coord).x;
+                uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
+
+                int l_off = (b - b_base) << 3;
+
+                // Unpack 32 weights ONCE and reuse across both tokens n0 and n1
+                float4 w0 = as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f));
+                float4 w1 = as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f));
+                float4 w2 = as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f));
+                float4 w3 = as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f));
+                float4 w4 = as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f));
+                float4 w5 = as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f));
+                float4 w6 = as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f));
+                float4 w7 = as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f));
+
+                // Token n0
+                {
+                    float4 acc = (float4)(0.0f);
+                    float4 sx  = (float4)(0.0f);
+                    float4 xv;
+                    xv = lx0[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
+                    xv = lx0[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
+                    xv = lx0[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
+                    xv = lx0[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
+                    xv = lx0[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
+                    xv = lx0[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
+                    xv = lx0[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
+                    xv = lx0[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
+
+                    float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+                    float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
+                    sum0 = fma(d, fma(-8388616.0f, sum_x, dot_q), sum0);
+                }
+
+                // Token n1
+                if (n1 < ne11) {
+                    float4 acc = (float4)(0.0f);
+                    float4 sx  = (float4)(0.0f);
+                    float4 xv;
+                    xv = lx1[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
+                    xv = lx1[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
+                    xv = lx1[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
+                    xv = lx1[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
+                    xv = lx1[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
+                    xv = lx1[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
+                    xv = lx1[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
+                    xv = lx1[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
+
+                    float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+                    float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
+                    sum1 = fma(d, fma(-8388616.0f, sum_x, dot_q), sum1);
+                }
+            }
+        }
+    }
+
+    if (m < ne01) {
+        __global float * restrict dst0_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n0 * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+        dst0_ptr[m] = sum0;
+        if (n1 < ne11) {
+            __global float * restrict dst1_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n1 * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+            dst1_ptr[m] = sum1;
+        }
+    }
+}
+
+
+
 __kernel void mul_mat_q4_0_f32_gemv_tex_dual_lds(
     __read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
     __read_only image2d_t scales_img1, __read_only image2d_t quants_img1,

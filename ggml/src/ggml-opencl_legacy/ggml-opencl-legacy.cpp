@@ -72,6 +72,7 @@ struct ggml_opencl_legacy_state {
 	cl_kernel		k_q8_0_gemm_tex_ximg = nullptr;
 	cl_kernel		k_q4_0_gemv_tex_lds        = nullptr;
 	cl_kernel		k_q4_0_gemm_tex_lds        = nullptr;
+	cl_kernel		k_q4_0_gemm_tex_lds_n2     = nullptr;
 	cl_kernel		k_q4_0_gemv_tex_dual_lds   = nullptr;
 	cl_kernel		k_q4_0_gemv_tex_triple_lds = nullptr;
 	cl_kernel		k_q4_0_gemv_tex_glu_lds    = nullptr;
@@ -242,6 +243,7 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			state.k_q8_0_gemm_tex_ximg = clCreateKernel(state.program, "mul_mat_q8_0_f32_gemm_tex_ximg", &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_lds        = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_lds",        &err); CL_CHECK(err);
 			state.k_q4_0_gemm_tex_lds        = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex_lds",        &err); CL_CHECK(err);
+			state.k_q4_0_gemm_tex_lds_n2     = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemm_tex_lds_n2",     &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_dual_lds   = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_dual_lds",   &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_triple_lds = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_triple_lds", &err); CL_CHECK(err);
 			state.k_q4_0_gemv_tex_glu_lds    = clCreateKernel(state.program, "mul_mat_q4_0_f32_gemv_tex_glu_lds",    &err); CL_CHECK(err);
@@ -266,6 +268,7 @@ static ggml_opencl_legacy_state & get_ocl_state() {
 			log_kernel_info("q8_0_gemm_tex_ximg",    state.k_q8_0_gemm_tex_ximg);
 			log_kernel_info("k_q4_0_gemv_tex_lds",    		state.k_q4_0_gemv_tex_lds);
 			log_kernel_info("k_q4_0_gemm_tex_lds",    		state.k_q4_0_gemm_tex_lds);
+			log_kernel_info("k_q4_0_gemm_tex_lds_n2", 		state.k_q4_0_gemm_tex_lds_n2);
 			log_kernel_info("k_q4_0_gemv_tex_dual_lds",		state.k_q4_0_gemv_tex_dual_lds);
 			log_kernel_info("k_q4_0_gemv_tex_triple_lds",	state.k_q4_0_gemv_tex_triple_lds);
 			log_kernel_info("k_q4_0_gemv_tex_glu_lds",		state.k_q4_0_gemv_tex_glu_lds);
@@ -786,8 +789,11 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 				size_t global[3] = { global0, (size_t)ne12, (size_t)ne13 };
 				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
 				return;
+
 			} else {
-				cl_kernel kernel = ocl.k_q4_0_gemm_tex_lds;
+
+				const bool use_n2 = (ne11 >= 2);
+				cl_kernel kernel = use_n2 ? ocl.k_q4_0_gemm_tex_lds_n2 : ocl.k_q4_0_gemm_tex_lds;
 				int arg = 0;
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &s_img));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &q_img));
@@ -808,11 +814,14 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
+				size_t global_n = use_n2 ? (size_t)((ne11 + 1) / 2) : (size_t)ne11;
 				size_t local[3]  = { 64, 1, 1 };
-				size_t global[3] = { global0, (size_t)ne11, (size_t)(ne12 * ne13) };
+				size_t global[3] = { global0, global_n, (size_t)(ne12 * ne13) };
 				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
 				return;
 			}
+
+
 		}
 	}
 
@@ -1659,12 +1668,15 @@ static bool try_fuse_multi_q4_0_gemv_tex(
         }
     }
 
+
     // Dual fusion (only when ne01 matches, e.g., ffn_gate + ffn_up)
     if (w0->ne[1] == dst1->src[0]->ne[1]) {
         int ne01 = (int)w0->ne[1];
 
         // Check if a following GGML_OP_GLU consumes (dst0, dst1) directly!
-        for (int g = found_idx[0] + 1; g < cgraph->n_nodes && g <= found_idx[0] + 4; g++) {
+        // Bypass on Q4_0 so it uses k_q4_0_gemv_tex_dual_lds (spill=0B) + op_glu instead of glu_lds (spill=48B).
+        for (int g = found_idx[0] + 1; is_q8 && g < cgraph->n_nodes && g <= found_idx[0] + 4; g++) {
+
             struct ggml_tensor * glu_node = cgraph->nodes[g];
             if ((glu_node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(glu_node)) continue;
 
