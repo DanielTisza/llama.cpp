@@ -1089,61 +1089,85 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_lds_n2(
 
         if (m < ne01) {
             int b_end = min(b_base + 8, num_blocks);
-            for (int b = b_base; b < b_end; b++) {
+
+			//Split into Two Scoped Halves (q_lo then q_hi)
+			for (int b = b_base; b < b_end; b++) {
                 int2 coord = (int2)(m, y_base + b);
                 float d  = read_imagef(scales_img, q4_sampler, coord).x;
                 uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
 
                 int l_off = (b - b_base) << 3;
+                float dot0 = 0.0f, sx0 = 0.0f;
+                float dot1 = 0.0f, sx1 = 0.0f;
 
-                // Unpack 32 weights ONCE and reuse across both tokens n0 and n1
-                float4 w0 = as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f));
-                float4 w1 = as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f));
-                float4 w2 = as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f));
-                float4 w3 = as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f));
-                float4 w4 = as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f));
-                float4 w5 = as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f));
-                float4 w6 = as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f));
-                float4 w7 = as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f));
-
-                // Token n0
+                // Half 1: Unpack low nibbles (w0..w3) once -> accumulate n0 & n1
                 {
-                    float4 acc = (float4)(0.0f);
-                    float4 sx  = (float4)(0.0f);
-                    float4 xv;
-                    xv = lx0[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
-                    xv = lx0[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
-                    xv = lx0[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
-                    xv = lx0[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
-                    xv = lx0[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
-                    xv = lx0[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
-                    xv = lx0[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
-                    xv = lx0[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
+                    float4 w0 = as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f));
+                    float4 w1 = as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f));
+                    float4 w2 = as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f));
+                    float4 w3 = as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f));
 
-                    float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
-                    float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
-                    sum0 = fma(d, fma(-8388616.0f, sum_x, dot_q), sum0);
+                    {
+                        float4 acc = (float4)(0.0f);
+                        float4 sx  = (float4)(0.0f);
+                        float4 xv;
+                        xv = lx0[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
+                        xv = lx0[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
+                        xv = lx0[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
+                        xv = lx0[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
+                        dot0 += (acc.x + acc.y) + (acc.z + acc.w);
+                        sx0  += (sx.x  + sx.y)  + (sx.z  + sx.w);
+                    }
+                    if (n1 < ne11) {
+                        float4 acc = (float4)(0.0f);
+                        float4 sx  = (float4)(0.0f);
+                        float4 xv;
+                        xv = lx1[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
+                        xv = lx1[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
+                        xv = lx1[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
+                        xv = lx1[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
+                        dot1 += (acc.x + acc.y) + (acc.z + acc.w);
+                        sx1  += (sx.x  + sx.y)  + (sx.z  + sx.w);
+                    }
                 }
 
-                // Token n1
-                if (n1 < ne11) {
-                    float4 acc = (float4)(0.0f);
-                    float4 sx  = (float4)(0.0f);
-                    float4 xv;
-                    xv = lx1[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
-                    xv = lx1[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
-                    xv = lx1[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
-                    xv = lx1[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
-                    xv = lx1[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
-                    xv = lx1[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
-                    xv = lx1[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
-                    xv = lx1[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
+                // Half 2: Reuse registers for high nibbles (w4..w7) -> accumulate n0 & n1
+                {
+                    float4 w4 = as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f));
+                    float4 w5 = as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f));
+                    float4 w6 = as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f));
+                    float4 w7 = as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f));
 
-                    float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
-                    float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
-                    sum1 = fma(d, fma(-8388616.0f, sum_x, dot_q), sum1);
+                    {
+                        float4 acc = (float4)(0.0f);
+                        float4 sx  = (float4)(0.0f);
+                        float4 xv;
+                        xv = lx0[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
+                        xv = lx0[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
+                        xv = lx0[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
+                        xv = lx0[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
+                        dot0 += (acc.x + acc.y) + (acc.z + acc.w);
+                        sx0  += (sx.x  + sx.y)  + (sx.z  + sx.w);
+                    }
+                    if (n1 < ne11) {
+                        float4 acc = (float4)(0.0f);
+                        float4 sx  = (float4)(0.0f);
+                        float4 xv;
+                        xv = lx1[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
+                        xv = lx1[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
+                        xv = lx1[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
+                        xv = lx1[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
+                        dot1 += (acc.x + acc.y) + (acc.z + acc.w);
+                        sx1  += (sx.x  + sx.y)  + (sx.z  + sx.w);
+                    }
+                }
+
+                sum0 = fma(d, fma(-8388616.0f, sx0, dot0), sum0);
+                if (n1 < ne11) {
+                    sum1 = fma(d, fma(-8388616.0f, sx1, dot1), sum1);
                 }
             }
+
         }
     }
 
