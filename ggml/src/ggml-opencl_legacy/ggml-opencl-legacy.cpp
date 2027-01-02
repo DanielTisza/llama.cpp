@@ -1812,7 +1812,7 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
 	//bool profile_this = (graph_calls >= 10 && graph_calls <= 20);
 	//bool profile_this = (graph_calls >= 15 && graph_calls <= 35);
 	//bool profile_this = (graph_calls == 20);
-	//bool profile_this = false;
+	bool profile_this = false;
 
     static double op_ms[GGML_OP_COUNT] = { 0 };
     static int    op_cnt[GGML_OP_COUNT] = { 0 };
