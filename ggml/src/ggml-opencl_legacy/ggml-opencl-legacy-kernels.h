@@ -885,7 +885,7 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_ximg(
 
 
 // ============================================================================
-// Proposition #3: 64-Thread Cooperative LDS x Broadcast + 2D Texture Weights
+// Proposition #3 + Precomputed LDS Block Sums (lsx[8], 64x1 Geometry)
 // ============================================================================
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_lds(
@@ -910,6 +910,7 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_lds(
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
     __local float4 lx[64]; // 64 * 16B = 1024B = 256 floats (8 Q4_0 blocks)
+    __local float  lsx[8]; // Precomputed block sums for 8 blocks
 
     const uint4 magic     = (uint4)(0x4B000000u);
     const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
@@ -926,30 +927,35 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_lds(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+        if (lid < 8 && (b_base + lid) < num_blocks) {
+            int l_off = lid << 3;
+            float4 s = (lx[l_off + 0] + lx[l_off + 1]) + (lx[l_off + 2] + lx[l_off + 3])
+                     + (lx[l_off + 4] + lx[l_off + 5]) + (lx[l_off + 6] + lx[l_off + 7]);
+            lsx[lid] = (s.x + s.y) + (s.z + s.w);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
         if (m < ne01) {
             int b_end = min(b_base + 8, num_blocks);
             for (int b = b_base; b < b_end; b++) {
+                int rel_b = b - b_base;
                 int2 coord = (int2)(m, y_base + b);
                 float d  = read_imagef(scales_img, q4_sampler, coord).x;
                 uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
 
-                int l_off = (b - b_base) << 3;
+                int l_off = rel_b << 3;
                 float4 acc = (float4)(0.0f);
-                float4 sx  = (float4)(0.0f);
-                float4 xv;
-
-                xv = lx[l_off + 0]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 1]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 2]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 3]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 4]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 5]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 6]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 7]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), lx[l_off + 0], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), lx[l_off + 1], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), lx[l_off + 2], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), lx[l_off + 3], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), lx[l_off + 4], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), lx[l_off + 5], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), lx[l_off + 6], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), lx[l_off + 7], acc);
 
                 float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
-                float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
-                sum = fma(d, fma(-8388616.0f, sum_x, dot_q), sum);
+                sum = fma(d, fma(-8388616.0f, lsx[rel_b], dot_q), sum);
             }
         }
     }
@@ -959,6 +965,7 @@ __kernel void mul_mat_q4_0_f32_gemv_tex_lds(
         dst_ptr[m] = sum;
     }
 }
+
 
 __kernel void mul_mat_q4_0_f32_gemm_tex_lds(
     __read_only image2d_t scales_img,
@@ -985,6 +992,7 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_lds(
     __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off + (ulong)n * nb11 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
 
     __local float4 lx[64];
+    __local float  lsx[8];
 
     const uint4 magic     = (uint4)(0x4B000000u);
     const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
@@ -1001,30 +1009,35 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_lds(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+        if (lid < 8 && (b_base + lid) < num_blocks) {
+            int l_off = lid << 3;
+            float4 s = (lx[l_off + 0] + lx[l_off + 1]) + (lx[l_off + 2] + lx[l_off + 3])
+                     + (lx[l_off + 4] + lx[l_off + 5]) + (lx[l_off + 6] + lx[l_off + 7]);
+            lsx[lid] = (s.x + s.y) + (s.z + s.w);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
         if (m < ne01) {
             int b_end = min(b_base + 8, num_blocks);
             for (int b = b_base; b < b_end; b++) {
+                int rel_b = b - b_base;
                 int2 coord = (int2)(m, y_base + b);
                 float d  = read_imagef(scales_img, q4_sampler, coord).x;
                 uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
 
-                int l_off = (b - b_base) << 3;
+                int l_off = rel_b << 3;
                 float4 acc = (float4)(0.0f);
-                float4 sx  = (float4)(0.0f);
-                float4 xv;
-
-                xv = lx[l_off + 0]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 1]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 2]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 3]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 4]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 5]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 6]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 7]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), lx[l_off + 0], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), lx[l_off + 1], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), lx[l_off + 2], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), lx[l_off + 3], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), lx[l_off + 4], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), lx[l_off + 5], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), lx[l_off + 6], acc);
+                acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), lx[l_off + 7], acc);
 
                 float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
-                float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
-                sum = fma(d, fma(-8388616.0f, sum_x, dot_q), sum);
+                sum = fma(d, fma(-8388616.0f, lsx[rel_b], dot_q), sum);
             }
         }
     }
@@ -1067,6 +1080,8 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_lds_n2(
 
     __local float4 lx0[64];
     __local float4 lx1[64];
+    __local float  lsx0[8];
+    __local float  lsx1[8];
 
     const uint4 magic     = (uint4)(0x4B000000u);
     const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
@@ -1087,173 +1102,165 @@ __kernel void mul_mat_q4_0_f32_gemm_tex_lds_n2(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+        if (lid < 8 && (b_base + lid) < num_blocks) {
+            int l_off = lid << 3;
+            float4 s0 = (lx0[l_off + 0] + lx0[l_off + 1]) + (lx0[l_off + 2] + lx0[l_off + 3])
+                      + (lx0[l_off + 4] + lx0[l_off + 5]) + (lx0[l_off + 6] + lx0[l_off + 7]);
+            lsx0[lid] = (s0.x + s0.y) + (s0.z + s0.w);
+            if (n1 < ne11) {
+                float4 s1 = (lx1[l_off + 0] + lx1[l_off + 1]) + (lx1[l_off + 2] + lx1[l_off + 3])
+                          + (lx1[l_off + 4] + lx1[l_off + 5]) + (lx1[l_off + 6] + lx1[l_off + 7]);
+                lsx1[lid] = (s1.x + s1.y) + (s1.z + s1.w);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
         if (m < ne01) {
             int b_end = min(b_base + 8, num_blocks);
 
-			//Split into Two Scoped Halves (q_lo then q_hi)
-			for (int b = b_base; b < b_end; b++) {
+            for (int b = b_base; b < b_end; b++) {
+                int rel_b = b - b_base;
                 int2 coord = (int2)(m, y_base + b);
                 float d  = read_imagef(scales_img, q4_sampler, coord).x;
-                uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
 
-                int l_off = (b - b_base) << 3;
-                float dot0 = 0.0f, sx0 = 0.0f;
-                float dot1 = 0.0f, sx1 = 0.0f;
 
-                // Half 1: Unpack low nibbles (w0..w3) once -> accumulate n0 & n1
-                {
-                    float4 w0 = as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f));
-                    float4 w1 = as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f));
-                    float4 w2 = as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f));
-                    float4 w3 = as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f));
-
-                    {
-                        float4 acc = (float4)(0.0f);
-                        float4 sx  = (float4)(0.0f);
-                        float4 xv;
-                        xv = lx0[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
-                        xv = lx0[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
-                        xv = lx0[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
-                        xv = lx0[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
-                        dot0 += (acc.x + acc.y) + (acc.z + acc.w);
-                        sx0  += (sx.x  + sx.y)  + (sx.z  + sx.w);
-                    }
-                    if (n1 < ne11) {
-                        float4 acc = (float4)(0.0f);
-                        float4 sx  = (float4)(0.0f);
-                        float4 xv;
-                        xv = lx1[l_off + 0]; sx += xv; acc = fma(w0, xv, acc);
-                        xv = lx1[l_off + 1]; sx += xv; acc = fma(w1, xv, acc);
-                        xv = lx1[l_off + 2]; sx += xv; acc = fma(w2, xv, acc);
-                        xv = lx1[l_off + 3]; sx += xv; acc = fma(w3, xv, acc);
-                        dot1 += (acc.x + acc.y) + (acc.z + acc.w);
-                        sx1  += (sx.x  + sx.y)  + (sx.z  + sx.w);
-                    }
-                }
-
-                // Half 2: Reuse registers for high nibbles (w4..w7) -> accumulate n0 & n1
-                {
-                    float4 w4 = as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f));
-                    float4 w5 = as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f));
-                    float4 w6 = as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f));
-                    float4 w7 = as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f));
-
-                    {
-                        float4 acc = (float4)(0.0f);
-                        float4 sx  = (float4)(0.0f);
-                        float4 xv;
-                        xv = lx0[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
-                        xv = lx0[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
-                        xv = lx0[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
-                        xv = lx0[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
-                        dot0 += (acc.x + acc.y) + (acc.z + acc.w);
-                        sx0  += (sx.x  + sx.y)  + (sx.z  + sx.w);
-                    }
-                    if (n1 < ne11) {
-                        float4 acc = (float4)(0.0f);
-                        float4 sx  = (float4)(0.0f);
-                        float4 xv;
-                        xv = lx1[l_off + 4]; sx += xv; acc = fma(w4, xv, acc);
-                        xv = lx1[l_off + 5]; sx += xv; acc = fma(w5, xv, acc);
-                        xv = lx1[l_off + 6]; sx += xv; acc = fma(w6, xv, acc);
-                        xv = lx1[l_off + 7]; sx += xv; acc = fma(w7, xv, acc);
-                        dot1 += (acc.x + acc.y) + (acc.z + acc.w);
-                        sx1  += (sx.x  + sx.y)  + (sx.z  + sx.w);
-                    }
-                }
-
-                sum0 = fma(d, fma(-8388616.0f, sx0, dot0), sum0);
-                if (n1 < ne11) {
-                    sum1 = fma(d, fma(-8388616.0f, sx1, dot1), sum1);
-                }
-            }
-
-        }
-    }
-
-    if (m < ne01) {
-        __global float * restrict dst0_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n0 * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-        dst0_ptr[m] = sum0;
-        if (n1 < ne11) {
-            __global float * restrict dst1_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n1 * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
-            dst1_ptr[m] = sum1;
-        }
-    }
+uint4 q4 = read_imageui(quants_img, q4_sampler, coord);
+int l_off = rel_b << 3;
+float dot0 = 0.0f;
+float dot1 = 0.0f;
+// Half 1: Unpack low nibbles (w0..w3) once -> accumulate n0 & n1
+{
+float4 w0 = as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f));
+float4 w1 = as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f));
+float4 w2 = as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f));
+float4 w3 = as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f));
+{
+float4 acc = (float4)(0.0f);
+acc = fma(w0, lx0[l_off + 0], acc);
+acc = fma(w1, lx0[l_off + 1], acc);
+acc = fma(w2, lx0[l_off + 2], acc);
+acc = fma(w3, lx0[l_off + 3], acc);
+dot0 += (acc.x + acc.y) + (acc.z + acc.w);
+}
+if (n1 < ne11) {
+float4 acc = (float4)(0.0f);
+acc = fma(w0, lx1[l_off + 0], acc);
+acc = fma(w1, lx1[l_off + 1], acc);
+acc = fma(w2, lx1[l_off + 2], acc);
+acc = fma(w3, lx1[l_off + 3], acc);
+dot1 += (acc.x + acc.y) + (acc.z + acc.w);
+}
+}
+// Half 2: Reuse registers for high nibbles (w4..w7) -> accumulate n0 & n1
+{
+float4 w4 = as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f));
+float4 w5 = as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f));
+float4 w6 = as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f));
+float4 w7 = as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f));
+{
+float4 acc = (float4)(0.0f);
+acc = fma(w4, lx0[l_off + 4], acc);
+acc = fma(w5, lx0[l_off + 5], acc);
+acc = fma(w6, lx0[l_off + 6], acc);
+acc = fma(w7, lx0[l_off + 7], acc);
+dot0 += (acc.x + acc.y) + (acc.z + acc.w);
+}
+if (n1 < ne11) {
+float4 acc = (float4)(0.0f);
+acc = fma(w4, lx1[l_off + 4], acc);
+acc = fma(w5, lx1[l_off + 5], acc);
+acc = fma(w6, lx1[l_off + 6], acc);
+acc = fma(w7, lx1[l_off + 7], acc);
+dot1 += (acc.x + acc.y) + (acc.z + acc.w);
+}
+}
+sum0 = fma(d, fma(-8388616.0f, lsx0[rel_b], dot0), sum0);
+if (n1 < ne11) {
+sum1 = fma(d, fma(-8388616.0f, lsx1[rel_b], dot1), sum1);
+}
+}
+}
+}
+if (m < ne01) {
+__global float * restrict dst0_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n0 * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+dst0_ptr[m] = sum0;
+if (n1 < ne11) {
+__global float * restrict dst1_ptr = (__global float * restrict)(dst_base + dst_off + (ulong)n1 * nb1 + (ulong)i12 * nb2 + (ulong)i13 * nb3);
+dst1_ptr[m] = sum1;
+}
+}
 }
 
 
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_dual_lds(
-    __read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
-    __read_only image2d_t scales_img1, __read_only image2d_t quants_img1,
-    __global const uchar * restrict src1_base, ulong src1_off,
-    __global       uchar * restrict dst0_base, ulong dst0_off,
-    __global       uchar * restrict dst1_base, ulong dst1_off,
-    int ne00, int ne01)
+__read_only image2d_t scales_img0, __read_only image2d_t quants_img0,
+__read_only image2d_t scales_img1, __read_only image2d_t quants_img1,
+__global const uchar * restrict src1_base, ulong src1_off,
+__global       uchar * restrict dst0_base, ulong dst0_off,
+__global       uchar * restrict dst1_base, ulong dst1_off,
+int ne00, int ne01)
 {
-    int m     = get_global_id(0);
-    int lid   = get_local_id(0); // 0..63
-    int which = get_global_id(1);
-
-    int num_blocks = ne00 >> 5;
-    __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
-
-    __local float4 lx[64];
-
-    const uint4 magic     = (uint4)(0x4B000000u);
-    const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
-    const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
-    const uint4 mask0f    = (uint4)(0x0Fu);
-
-    float sum = 0.0f;
-
-    for (int b_base = 0; b_base < num_blocks; b_base += 8) {
-        int f4_idx = (b_base << 3) + lid;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if ((f4_idx << 2) < ne00) {
-            lx[lid] = vload4((size_t)f4_idx, x_ptr);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        if (m < ne01) {
-            int b_end = min(b_base + 8, num_blocks);
-            for (int b = b_base; b < b_end; b++) {
-                int2 coord = (int2)(m, b);
-                float d  = (which == 0)
-                    ? read_imagef(scales_img0, q4_sampler, coord).x
-                    : read_imagef(scales_img1, q4_sampler, coord).x;
-                uint4 q4 = (which == 0)
-                    ? read_imageui(quants_img0, q4_sampler, coord)
-                    : read_imageui(quants_img1, q4_sampler, coord);
-
-                int l_off = (b - b_base) << 3;
-                float4 acc = (float4)(0.0f);
-                float4 sx  = (float4)(0.0f);
-                float4 xv;
-
-                xv = lx[l_off + 0]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 1]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 2]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 3]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
-                xv = lx[l_off + 4]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 5]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 6]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
-                xv = lx[l_off + 7]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
-
-                float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
-                float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
-                sum = fma(d, fma(-8388616.0f, sum_x, dot_q), sum);
-            }
-        }
-    }
-
-    if (m < ne01) {
-        __global float * restrict dst_ptr = (which == 0)
-		? (__global float * restrict)(dst0_base + dst0_off)
-		: (__global float * restrict)(dst1_base + dst1_off);
-		dst_ptr[m] = sum;
-	}
+int m     = get_global_id(0);
+int lid   = get_local_id(0); // 0..63
+int which = get_global_id(1);
+int num_blocks = ne00 >> 5;
+__global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
+__local float4 lx[64];
+__local float  lsx[8];
+const uint4 magic     = (uint4)(0x4B000000u);
+const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
+const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
+const uint4 mask0f    = (uint4)(0x0Fu);
+float sum = 0.0f;
+for (int b_base = 0; b_base < num_blocks; b_base += 8) {
+int f4_idx = (b_base << 3) + lid;
+barrier(CLK_LOCAL_MEM_FENCE);
+if ((f4_idx << 2) < ne00) {
+lx[lid] = vload4((size_t)f4_idx, x_ptr);
 }
+barrier(CLK_LOCAL_MEM_FENCE);
+if (lid < 8 && (b_base + lid) < num_blocks) {
+int l_off = lid << 3;
+float4 s = (lx[l_off + 0] + lx[l_off + 1]) + (lx[l_off + 2] + lx[l_off + 3])
++ (lx[l_off + 4] + lx[l_off + 5]) + (lx[l_off + 6] + lx[l_off + 7]);
+lsx[lid] = (s.x + s.y) + (s.z + s.w);
+}
+barrier(CLK_LOCAL_MEM_FENCE);
+if (m < ne01) {
+int b_end = min(b_base + 8, num_blocks);
+for (int b = b_base; b < b_end; b++) {
+int rel_b = b - b_base;
+int2 coord = (int2)(m, b);
+float d  = (which == 0)
+? read_imagef(scales_img0, q4_sampler, coord).x
+: read_imagef(scales_img1, q4_sampler, coord).x;
+uint4 q4 = (which == 0)
+? read_imageui(quants_img0, q4_sampler, coord)
+: read_imageui(quants_img1, q4_sampler, coord);
+int l_off = rel_b << 3;
+float4 acc = (float4)(0.0f);
+acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), lx[l_off + 0], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), lx[l_off + 1], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), lx[l_off + 2], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), lx[l_off + 3], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), lx[l_off + 4], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), lx[l_off + 5], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), lx[l_off + 6], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), lx[l_off + 7], acc);
+float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
+sum = fma(d, fma(-8388616.0f, lsx[rel_b], dot_q), sum);
+}
+}
+}
+if (m < ne01) {
+__global float * restrict dst_ptr = (which == 0)
+? (__global float * restrict)(dst0_base + dst0_off)
+: (__global float * restrict)(dst1_base + dst1_off);
+dst_ptr[m] = sum;
+}
+}
+
 
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_triple_lds(
@@ -1281,6 +1288,7 @@ m = gid - (ne01_0 + ne01_1);
 int num_blocks = ne00 >> 5;
 __global const float * restrict x_ptr = (__global const float * restrict)(src1_base + src1_off);
 __local float4 lx[64];
+__local float  lsx[8];
 const uint4 magic     = (uint4)(0x4B000000u);
 const uint4 shifts_lo = (uint4)(0u, 8u, 16u, 24u);
 const uint4 shifts_hi = (uint4)(4u, 12u, 20u, 28u);
@@ -1293,9 +1301,17 @@ if ((f4_idx << 2) < ne00) {
 lx[lid] = vload4((size_t)f4_idx, x_ptr);
 }
 barrier(CLK_LOCAL_MEM_FENCE);
+if (lid < 8 && (b_base + lid) < num_blocks) {
+int l_off = lid << 3;
+float4 s = (lx[l_off + 0] + lx[l_off + 1]) + (lx[l_off + 2] + lx[l_off + 3])
++ (lx[l_off + 4] + lx[l_off + 5]) + (lx[l_off + 6] + lx[l_off + 7]);
+lsx[lid] = (s.x + s.y) + (s.z + s.w);
+}
+barrier(CLK_LOCAL_MEM_FENCE);
 if (gid < total_rows) {
 int b_end = min(b_base + 8, num_blocks);
 for (int b = b_base; b < b_end; b++) {
+int rel_b = b - b_base;
 int2 coord = (int2)(m, b);
 float d  = (which == 0) ? read_imagef(scales_img0, q4_sampler, coord).x
 : (which == 1) ? read_imagef(scales_img1, q4_sampler, coord).x
@@ -1303,21 +1319,18 @@ float d  = (which == 0) ? read_imagef(scales_img0, q4_sampler, coord).x
 uint4 q4 = (which == 0) ? read_imageui(quants_img0, q4_sampler, coord)
 : (which == 1) ? read_imageui(quants_img1, q4_sampler, coord)
 : read_imageui(quants_img2, q4_sampler, coord);
-int l_off = (b - b_base) << 3;
+int l_off = rel_b << 3;
 float4 acc = (float4)(0.0f);
-float4 sx  = (float4)(0.0f);
-float4 xv;
-xv = lx[l_off + 0]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), xv, acc);
-xv = lx[l_off + 1]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), xv, acc);
-xv = lx[l_off + 2]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), xv, acc);
-xv = lx[l_off + 3]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), xv, acc);
-xv = lx[l_off + 4]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), xv, acc);
-xv = lx[l_off + 5]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), xv, acc);
-xv = lx[l_off + 6]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), xv, acc);
-xv = lx[l_off + 7]; sx += xv; acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), xv, acc);
+acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_lo) & mask0f)), lx[l_off + 0], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_lo) & mask0f)), lx[l_off + 1], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_lo) & mask0f)), lx[l_off + 2], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_lo) & mask0f)), lx[l_off + 3], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.x) >> shifts_hi) & mask0f)), lx[l_off + 4], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.y) >> shifts_hi) & mask0f)), lx[l_off + 5], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.z) >> shifts_hi) & mask0f)), lx[l_off + 6], acc);
+acc = fma(as_float4(magic | (((uint4)(q4.w) >> shifts_hi) & mask0f)), lx[l_off + 7], acc);
 float dot_q = (acc.x + acc.y) + (acc.z + acc.w);
-float sum_x = (sx.x  + sx.y)  + (sx.z  + sx.w);
-sum = fma(d, fma(-8388616.0f, sum_x, dot_q), sum);
+sum = fma(d, fma(-8388616.0f, lsx[rel_b], dot_q), sum);
 }
 }
 }
@@ -1328,6 +1341,8 @@ __global float * restrict dst_ptr = (which == 0) ? (__global float * restrict)(d
 dst_ptr[m] = sum;
 }
 }
+
+
 
 
 __kernel void mul_mat_q4_0_f32_gemv_tex_glu_lds(
