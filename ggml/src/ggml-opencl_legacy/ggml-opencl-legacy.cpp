@@ -765,7 +765,9 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 			cl_mem s_img = tex_it->second.scales_img;
 			cl_mem q_img = tex_it->second.quants_img;
 
-			size_t global0 = (((size_t)ne01 + 63) / 64) * 64;
+			// Change global0 rounding from 64 to 128:
+			size_t global0 = (((size_t)ne01 + 127) / 128) * 128;
+			size_t num_groups0 = ((size_t)ne01 + 127) / 128;
 
 			if (ne11 == 1) {
 				cl_kernel kernel = ocl.k_q4_0_gemv_tex_lds;
@@ -785,8 +787,9 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r2));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
-				size_t local[3]  = { 64, 1, 1 };
-				size_t global[3] = { global0, (size_t)ne12, (size_t)ne13 };
+				size_t local[3]  = { 64, 2, 1 };
+				size_t global[3] = { num_groups0 * 64, (size_t)ne12 * 2, (size_t)ne13 };
+
 				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
 				return;
 
@@ -815,8 +818,9 @@ static void ggml_opencl_legacy_mul_mat(ggml_opencl_legacy_state & ocl, struct gg
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &r3));
 
 				size_t global_n = use_n2 ? (size_t)((ne11 + 1) / 2) : (size_t)ne11;
-				size_t local[3]  = { 64, 1, 1 };
-				size_t global[3] = { global0, global_n, (size_t)(ne12 * ne13) };
+				size_t local[3]  = { 64, 2, 1 };
+				size_t global[3] = { num_groups0 * 64, global_n * 2, (size_t)(ne12 * ne13) };
+
 				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
 				return;
 			}
@@ -1656,10 +1660,13 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_1));
 				CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01_2));
 
-				size_t total_rows = (size_t)(ne01_0 + ne01_1 + ne01_2);
-				size_t local  = 64;
-				size_t global = ((total_rows + 63) / 64) * 64;
-				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr));
+				size_t total_rows  = (size_t)(ne01_0 + ne01_1 + ne01_2);
+				size_t num_groups0 = (total_rows + 127) / 128;
+				size_t local[2]    = { 64, 2 };
+				size_t global[2]   = { num_groups0 * 64, 2 };
+				CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, local, 0, nullptr, nullptr));
+
+
 
 				skipped[found_idx[0]] = 1;
 				skipped[found_idx[1]] = 1;
@@ -1776,9 +1783,12 @@ static bool try_fuse_multi_q4_0_gemv_tex(
 			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne00));
 			CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),      &ne01));
 
-			size_t local[2]  = { 64, 1 };
-			size_t global[2] = { (((size_t)ne01 + 63) / 64) * 64, 2 };
+
+			size_t num_groups0 = ((size_t)ne01 + 127) / 128;
+			size_t local[2]    = { 64, 2 };
+			size_t global[2]   = { num_groups0 * 64, 2 * 2 };
 			CL_CHECK(clEnqueueNDRangeKernel(ocl.queue, kernel, 2, nullptr, global, local, 0, nullptr, nullptr));
+
 
             skipped[found_idx[0]] = 1;
             return true;
@@ -1801,7 +1811,7 @@ static enum ggml_status ggml_backend_opencl_legacy_graph_compute(ggml_backend_t 
     //bool profile_this = (graph_calls >= 10 && graph_calls <= 60);
 	//bool profile_this = (graph_calls >= 10 && graph_calls <= 20);
 	//bool profile_this = (graph_calls >= 15 && graph_calls <= 35);
-	bool profile_this = (graph_calls == 20);
+	//bool profile_this = (graph_calls == 20);
 	//bool profile_this = false;
 
     static double op_ms[GGML_OP_COUNT] = { 0 };
